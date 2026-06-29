@@ -353,6 +353,24 @@ class TestRunClaudeErrorClassification:
         reply = self._run(tmp_path, monkeypatch, proc, "TE4")
         assert reply == "Sorry, I encountered an error processing your request."
 
+    def test_usage_limit_in_result_event_is_named(self, tmp_path, monkeypatch):
+        # The real bug: a usage/quota limit arrives via the result event with
+        # EMPTY stderr, so the stderr-only classifier missed it -> generic message.
+        line = (json.dumps({"type": "result", "subtype": "error", "is_error": True,
+                            "result": "Claude AI usage limit reached|1750000000"}) + "\n").encode()
+        proc = FakeProcess([line], returncode=1, pid=3005)  # stderr empty
+        reply = self._run(tmp_path, monkeypatch, proc, "TE5")
+        assert "usage limit" in reply
+        assert claude_handler._is_run_failure(reply)
+
+    def test_limit_in_plain_stdout_line_when_rc_zero(self, tmp_path, monkeypatch):
+        # rc=0 but no result event and a plain-text limit notice on stdout -> still
+        # surfaced (previously "Sorry, I couldn't parse the response.").
+        proc = FakeProcess([b"Claude AI usage limit reached|1750000000\n"],
+                           returncode=0, pid=3006)
+        reply = self._run(tmp_path, monkeypatch, proc, "TE6")
+        assert "usage limit" in reply
+
 
 class TestJsonlPath:
     def test_encodes_cwd_with_dashes(self):
