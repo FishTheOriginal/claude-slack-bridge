@@ -315,6 +315,45 @@ class TestRunClaudePersistsLifecycle:
         assert reply != claude_handler._INTERRUPTED_REPLY
 
 
+class TestRunClaudeErrorClassification:
+    """A non-zero exit surfaces WHY (from stderr), redacted, and stays retryable."""
+
+    def _run(self, tmp_path, monkeypatch, proc, thread="TE"):
+        path = _store(tmp_path)
+        handler = ClaudeHandler(FakeSlackClient(), store_path=path)
+        asyncio.run(handler.initialize())
+        _patch_subprocess(monkeypatch, proc)
+        return asyncio.run(handler._run_claude(["claude"], "p", cwd="/c", thread_ts=thread))
+
+    def test_rate_limit_is_surfaced_and_still_retryable(self, tmp_path, monkeypatch):
+        proc = FakeProcess([], returncode=1, pid=3001)
+        proc.stderr = FakeProcess._aiter([b"API Error: 429 rate_limit_error\n"])
+        reply = self._run(tmp_path, monkeypatch, proc, "TE1")
+        assert reply.startswith("Sorry, I encountered an error processing your request.")
+        assert "rate limited" in reply
+        assert claude_handler._is_run_failure(reply)  # resume policy still retries it
+
+    def test_overloaded_529_is_named(self, tmp_path, monkeypatch):
+        proc = FakeProcess([], returncode=1, pid=3002)
+        proc.stderr = FakeProcess._aiter([b"Error: 529 overloaded_error\n"])
+        assert "overloaded" in self._run(tmp_path, monkeypatch, proc, "TE2")
+
+    def test_unknown_stderr_tail_is_surfaced_redacted(self, tmp_path, monkeypatch):
+        proc = FakeProcess([], returncode=1, pid=3003)
+        proc.stderr = FakeProcess._aiter(
+            [b"boom T=ogk2r42gpi01pe7vwd4ljgdmhow3ye69vjrfi91asy\n"]
+        )
+        reply = self._run(tmp_path, monkeypatch, proc, "TE3")
+        assert "ogk2r42gpi01pe7" not in reply  # secret masked
+        assert "[redacted]" in reply
+        assert claude_handler._is_run_failure(reply)
+
+    def test_empty_stderr_keeps_exact_generic_sentinel(self, tmp_path, monkeypatch):
+        proc = FakeProcess([], returncode=1, pid=3004)  # stderr empty by default
+        reply = self._run(tmp_path, monkeypatch, proc, "TE4")
+        assert reply == "Sorry, I encountered an error processing your request."
+
+
 class TestJsonlPath:
     def test_encodes_cwd_with_dashes(self):
         p = claude_handler._jsonl_path("/home/node/proj/x", "sid-1")

@@ -38,6 +38,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Awaitable, Callable, NamedTuple
 
+from security import redact_secrets
+
 logger = logging.getLogger(__name__)
 
 # A run is killed only after IDLE_TIMEOUT seconds with NO stream activity
@@ -56,6 +58,10 @@ PROGRESS_ACTIONS = int(os.environ.get("PROGRESS_ACTIONS", "99"))
 # hint (the run is on a long quiet step, e.g. a slow build). Distinct from
 # IDLE_TIMEOUT, which kills the run; this only annotates it.
 IDLE_HINT = float(os.environ.get("IDLE_HINT_SECONDS", "30"))
+# Once a call's prompt reaches this % of the model's context window, the live
+# status nudges the user to start a fresh session/thread (long contexts get
+# slower, pricier and more error-prone). Set CTX_WARN_PCT=0 to disable.
+CTX_WARN_PCT = int(os.environ.get("CTX_WARN_PCT", "45"))
 
 # A progress callback receives an immutable snapshot of run progress and pushes
 # it to Slack (create/edit a status message). Owned by the daemon; the handler
@@ -86,6 +92,55 @@ _RUN_FAILURE_SENTINELS = frozenset({
     "Sorry, I encountered an error processing your request.",
     "Sorry, I couldn't parse the response.",
 })
+
+# A non-zero exit may append a classified reason to this stem (e.g. "… (rate
+# limited — try again shortly)"). The exact stem stays in _RUN_FAILURE_SENTINELS
+# so a bare failure still matches; the prefix lets the resume policy recognise the
+# enriched variants too. The stem is long and specific enough that a genuine
+# model reply never starts with it.
+_RUN_FAILURE_PREFIX = "Sorry, I encountered an error processing your request."
+
+
+def _is_run_failure(reply: str) -> bool:
+    """True for any _run_claude failure reply, plain or reason-enriched."""
+    return reply in _RUN_FAILURE_SENTINELS or reply.startswith(_RUN_FAILURE_PREFIX)
+
+
+# stderr substrings -> short human reason, checked in order (most specific first).
+_ERROR_SIGNATURES: list[tuple[tuple[str, ...], str]] = [
+    (("rate limit", "rate_limit", "429"), "rate limited — try again shortly"),
+    (("overloaded", "529"), "the API is overloaded — try again shortly"),
+    (("credit balance", "insufficient", "quota", "billing", "payment required", " 402"),
+     "credit/quota issue — check the Anthropic account"),
+    (("invalid api key", "invalid x-api-key", "authentication", "unauthorized",
+      "forbidden", " 401", " 403"),
+     "authentication failed — check the API key"),
+    (("prompt is too long", "context length", "maximum context", "too many tokens",
+      "context_length_exceeded"),
+     "the context is too large — start a new session or shorten the request"),
+    (("internal server error", "bad gateway", "gateway timeout", "service unavailable",
+      " 500", " 502", " 503", " 504"),
+     "an upstream server error — try again"),
+    (("timed out", "timeout", "econnreset", "econnrefused", "getaddrinfo",
+      "network", "dns"),
+     "a network problem — try again"),
+]
+
+
+def _classify_run_error(stderr_lines: list[str]) -> "str | None":
+    """Map captured stderr to a short, user-facing reason (None if unrecognised).
+
+    On no match but non-empty stderr, returns the last line (redacted + clipped)
+    so the reply still says something concrete rather than a generic apology.
+    """
+    blob = " ".join(stderr_lines).lower()
+    if not blob.strip():
+        return None
+    for needles, reason in _ERROR_SIGNATURES:
+        if any(n in blob for n in needles):
+            return reason
+    last = stderr_lines[-1].strip()
+    return redact_secrets(_clip(last, 160)) if last else None
 
 # A run terminated by a signal (returncode < 0 — e.g. an OOM kill or a
 # deliberate stop) is NOT a transient failure: retrying it just re-executes work
@@ -340,6 +395,10 @@ def _strip_inline_md(text: str) -> str:
 _ACTIONS_CHARS = 2500
 # Max todo lines shown in the live checklist before collapsing the tail.
 _TODOS_MAX = 15
+# Max subagents listed in the live status before collapsing the tail.
+_SUBAGENTS_MAX = 10
+# Status icon per subagent state (running / finished / finished-with-error).
+_SUBAGENT_ICON = {"running": "🔄", "done": "✅", "error": "⚠️"}
 # Max per-file lines in the changed-files section (Slack "Show more" collapses it).
 _FILES_MAX = 99
 # Status icon per todo state (no interactive checkboxes in a posted message).
@@ -469,6 +528,7 @@ class _Progress(NamedTuple):
     done: bool
     meta: str = ""
     todos: str = ""  # checklist block (statuses), shown as its own section
+    subagents: str = ""  # subagent list (purpose + status), shown as its own section
     files: str = ""  # changed-files block, shown as its own (collapsible) section
 
 
@@ -502,7 +562,10 @@ class _ProgressTracker:
         self._errors = 0                     # tool_result blocks flagged is_error
         self._last_error = ""                # first line of the latest error result
         self._tool_counts: dict[str, int] = {}  # per-tool-name use counts
-        self._subagents = 0                  # Task tool launches
+        self._subagents = 0                  # Task tool launches (count)
+        # Per-subagent runs: {id, type, desc, status} in launch order. Status
+        # flips running -> done/error when the matching tool_result arrives.
+        self._subagent_runs: list[dict] = []
         self._todos: list[tuple[str, str]] = []  # (content, status) latest TodoWrite
         self._turns = 0                      # assistant turns (overridden by result)
         self._model = ""                     # from system:init
@@ -518,7 +581,12 @@ class _ProgressTracker:
         return self._dirty
 
     def _push(self, action: str) -> None:
-        """Record the newest action, collapsing consecutive duplicates."""
+        """Record the newest action, collapsing consecutive duplicates.
+
+        Secrets in the action text (command lines, URLs, prose) are masked here
+        so nothing credential-shaped reaches Slack — see security.redact_secrets.
+        """
+        action = redact_secrets(action)
         if self._actions and self._actions[-1] == action:
             return
         self._actions.append(action)
@@ -543,14 +611,20 @@ class _ProgressTracker:
                 if isinstance(block, dict):
                     self._ingest_assistant_block(block)
         elif etype == "user":
-            # tool_result blocks ride on user events; count the failed ones.
+            # tool_result blocks ride on user events: flip subagent status by
+            # tool_use_id and count the failed ones.
             for block in event.get("message", {}).get("content", []) or []:
-                if isinstance(block, dict) and block.get("type") == "tool_result" \
-                        and block.get("is_error"):
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                is_err = bool(block.get("is_error"))
+                self._mark_subagent_done(block.get("tool_use_id") or "", error=is_err)
+                if is_err:
                     self._errors += 1
                     raw = _tool_result_text(block).strip()
                     if raw:
-                        self._last_error = _clip(_strip_inline_md(raw.splitlines()[0]), 80)
+                        self._last_error = redact_secrets(
+                            _clip(_strip_inline_md(raw.splitlines()[0]), 80)
+                        )
                     self._dirty = True
         elif etype == "system":
             if event.get("model"):
@@ -602,6 +676,16 @@ class _ProgressTracker:
         self._tool_counts[name] = self._tool_counts.get(name, 0) + 1
         if name == "Task":
             self._subagents += 1
+            # description is the short purpose; fall back to the first prompt line.
+            desc = (inp.get("description") or "").strip()
+            if not desc and inp.get("prompt"):
+                desc = str(inp["prompt"]).strip().splitlines()[0]
+            self._subagent_runs.append({
+                "id": block.get("id") or "",
+                "type": (inp.get("subagent_type") or "").strip(),
+                "desc": desc,
+                "status": "running",
+            })
         elif name == "TodoWrite":
             self._ingest_todos(inp)
         elif name == "Skill":
@@ -638,10 +722,16 @@ class _ProgressTracker:
             self._reads += 1
             path = inp.get("file_path") or ""
             arg = f"`{os.path.basename(path)}`" if path else ""
+        elif name == "Task":
+            run = self._subagent_runs[-1] if self._subagent_runs else {}
+            label = run.get("type") or "subagent"
+            if run.get("desc"):
+                label += f": {run['desc']}"
+            arg = f"`{_clip(label, 120)}`"
         elif name == "Bash":
             cmd = (inp.get("command") or "").strip()
             if cmd:
-                first = cmd.splitlines()[0]
+                first = redact_secrets(cmd.splitlines()[0])
                 self._commands.append(first)
                 arg = f"`{_clip(first, 160)}`"
         elif name in ("Grep", "Glob"):
@@ -663,6 +753,20 @@ class _ProgressTracker:
         if parsed:
             self._todos = parsed
             self._dirty = True
+
+    def _mark_subagent_done(self, tool_use_id: str, *, error: bool) -> None:
+        """Flip the matching subagent run to done/error when its result arrives.
+
+        Matched by tool_use_id, so non-Task tool_results never touch the list
+        (only Task launches are recorded). A blank id matches nothing.
+        """
+        if not tool_use_id:
+            return
+        for run in self._subagent_runs:
+            if run["id"] == tool_use_id and run["status"] == "running":
+                run["status"] = "error" if error else "done"
+                self._dirty = True
+                return
 
     # -- rendering helpers --------------------------------------------------
 
@@ -703,16 +807,41 @@ class _ProgressTracker:
         return "\n".join(lines)
 
     def _todos_block(self) -> str:
-        """Checklist of the current todos with status icons (empty when none)."""
+        """Checklist of the current todos with status icons (empty when none).
+
+        Rendered in the agent's own TodoWrite order (execution order) and numbered
+        from the top, so the item worked first reads as ``1.`` — not reversed.
+        """
         if not self._todos:
             return ""
         done = sum(1 for _, s in self._todos if s == "completed")
         lines = [f"📋 *Todos {done}/{len(self._todos)}*"]
-        for content, status in self._todos[:_TODOS_MAX]:
+        for i, (content, status) in enumerate(self._todos[:_TODOS_MAX], start=1):
             icon = _TODO_ICON.get(status, "⬜")
-            lines.append(f"{icon} {_clip(_strip_inline_md(content), 80)}")
+            lines.append(f"`{i}.` {icon} {_clip(_strip_inline_md(content), 80)}")
         if len(self._todos) > _TODOS_MAX:
             lines.append(f"…+{len(self._todos) - _TODOS_MAX} more")
+        return "\n".join(lines)
+
+    def _subagents_block(self) -> str:
+        """List launched subagents with their purpose and status (empty when none).
+
+        Status is launch/running/done only — the parent stream does not expose a
+        subagent's internal tool activity, so the bridge cannot show it.
+        """
+        if not self._subagent_runs:
+            return ""
+        done = sum(1 for r in self._subagent_runs if r["status"] != "running")
+        n = len(self._subagent_runs)
+        lines = [f"🤖 *Subagents {done}/{n}*"]
+        for run in self._subagent_runs[:_SUBAGENTS_MAX]:
+            icon = _SUBAGENT_ICON.get(run["status"], "🔄")
+            label = run["type"] or "subagent"
+            if run["desc"]:
+                label += f" — {run['desc']}"
+            lines.append(f"{icon} {_clip(_strip_inline_md(label), 80)}")
+        if n > _SUBAGENTS_MAX:
+            lines.append(f"…+{n - _SUBAGENTS_MAX} more")
         return "\n".join(lines)
 
     def _tokens_str(self) -> str:
@@ -726,6 +855,12 @@ class _ProgressTracker:
         if cost is not None:
             s += f" ({_fmt_cost(cost)})"   # 🪙 ↑12k ↓4.2k ⚡368k ($22)
         return s
+
+    def _ctx_pct(self) -> "int | None":
+        """Latest prompt size as a % of the model's context window (None if unknown)."""
+        if not self._ctx_last:
+            return None
+        return round(self._ctx_last / _model_context(self._model) * 100)
 
     def _meta(self, elapsed: str) -> str:
         """Muted context block: activity line + resource line."""
@@ -744,9 +879,9 @@ class _ProgressTracker:
         line_b: list[str] = []
         if self._tok_out or self._tok_in:
             line_b.append(self._tokens_str())
-        if self._ctx_last:  # used/window AND % (window is per-model, so % stays sane)
+        pct = self._ctx_pct()
+        if pct is not None:  # used/window AND % (window is per-model, so % stays sane)
             window = _model_context(self._model)
-            pct = round(self._ctx_last / window * 100)
             line_b.append(f"ctx {_fmt_tokens(self._ctx_last)}/{_fmt_tokens(window)} ({pct}%)")
         if self._turns:
             line_b.append(f"{self._turns} turn{'s' if self._turns != 1 else ''}")
@@ -792,9 +927,13 @@ class _ProgressTracker:
             lines.append(f"… and {hidden} more")
         if not done and idle >= IDLE_HINT:       # surface a stuck/quiet run
             lines.insert(0, f"⏳ idle {_fmt_duration(idle)} — still on the current step")
+        pct = self._ctx_pct()
+        if CTX_WARN_PCT > 0 and pct is not None and pct >= CTX_WARN_PCT:
+            lines.insert(0, f"🟠 context {pct}% — consider starting a new session/thread")
         live = "\n".join(lines) if lines else "🔄 Working…"
         return _Progress(
             live=live, meta=self._meta(elapsed), todos=self._todos_block(),
+            subagents=self._subagents_block(),
             files=self._files_block(), summary=self._render_summary(elapsed), done=done,
         )
 
@@ -914,14 +1053,14 @@ class ClaudeHandler:
                 cmd, prompt, cwd=project_dir, thread_ts=thread_ts, channel=channel,
                 progress_cb=progress_cb,
             )
-            if reply not in _RUN_FAILURE_SENTINELS:
+            if not _is_run_failure(reply):
                 return reply
             logger.warning("Resume of %s failed; retrying once.", session_id)
             reply = await self._run_claude(
                 cmd, prompt, cwd=project_dir, thread_ts=thread_ts, channel=channel,
                 progress_cb=progress_cb,
             )
-            if reply not in _RUN_FAILURE_SENTINELS:
+            if not _is_run_failure(reply):
                 return reply
             logger.warning("Resume of %s failed twice; scraping thread history.", session_id)
         else:
@@ -1220,6 +1359,7 @@ class ClaudeHandler:
             last_event = loop.time()
             flushed_once = False
             idle_killed = False
+            stderr_tail: deque[str] = deque(maxlen=25)  # recent stderr for error classification
 
             async def consume_stdout() -> None:
                 nonlocal final_result, last_event
@@ -1250,6 +1390,7 @@ class ClaudeHandler:
                     line = raw_line.decode("utf-8", errors="replace").rstrip()
                     if line:
                         last_event = loop.time()
+                        stderr_tail.append(line)
                         logger.warning("claude stderr: %s", line[:1000])
 
             async def monitor() -> None:
@@ -1307,7 +1448,12 @@ class ClaudeHandler:
                     # Killed by a signal (deliberate stop / OOM), not a transient
                     # error — do not let the resume policy retry it.
                     return _INTERRUPTED_REPLY
-                return "Sorry, I encountered an error processing your request."
+                # Surface WHY when stderr names a known cause (rate limit, quota,
+                # server error, …) instead of the bare generic apology.
+                reason = _classify_run_error(list(stderr_tail))
+                if reason:
+                    return f"{_RUN_FAILURE_PREFIX} ({reason})"
+                return _RUN_FAILURE_PREFIX
 
             if final_result is None:
                 logger.warning("Claude stream ended with no result event.")
