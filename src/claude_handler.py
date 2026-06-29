@@ -106,8 +106,30 @@ def _is_run_failure(reply: str) -> bool:
     return reply in _RUN_FAILURE_SENTINELS or reply.startswith(_RUN_FAILURE_PREFIX)
 
 
+def _result_error_text(ev: "dict | None") -> str:
+    """Flatten a `result` stream event's text fields, for error classification.
+
+    A usage/quota limit can arrive as a result event (often with empty stderr),
+    so its subtype/result/error/message text is folded into the same blob the
+    stderr classifier sees. Empty string when there's nothing useful.
+    """
+    if not isinstance(ev, dict):
+        return ""
+    parts: list[str] = []
+    for key in ("subtype", "result", "error", "message"):
+        v = ev.get(key)
+        if isinstance(v, str):
+            parts.append(v)
+        elif isinstance(v, dict):
+            parts.append(json.dumps(v))
+    return " ".join(parts)
+
+
 # stderr substrings -> short human reason, checked in order (most specific first).
 _ERROR_SIGNATURES: list[tuple[tuple[str, ...], str]] = [
+    (("usage limit", "usage_limit", "limit reached", "limit will reset",
+      "5-hour limit", "weekly limit"),
+     "Claude usage limit reached — try again later or check the plan"),
     (("rate limit", "rate_limit", "429"), "rate limited — try again shortly"),
     (("overloaded", "529"), "the API is overloaded — try again shortly"),
     (("credit balance", "insufficient", "quota", "billing", "payment required", " 402"),
@@ -139,7 +161,8 @@ def _classify_run_error(stderr_lines: list[str]) -> "str | None":
     for needles, reason in _ERROR_SIGNATURES:
         if any(n in blob for n in needles):
             return reason
-    last = stderr_lines[-1].strip()
+    # Fall back to the last meaningful line (skip blank/placeholder entries).
+    last = next((ln.strip() for ln in reversed(stderr_lines) if ln.strip()), "")
     return redact_secrets(_clip(last, 160)) if last else None
 
 # A run terminated by a signal (returncode < 0 — e.g. an OOM kill or a
@@ -579,6 +602,14 @@ class _ProgressTracker:
     @property
     def dirty(self) -> bool:
         return self._dirty
+
+    def has_content(self) -> bool:
+        """True once any action has been recorded (something worth posting).
+
+        Gates the first status post so an empty "🔄 Working… · 0 tools" panel —
+        model known but nothing done yet — never gets sent.
+        """
+        return self._total > 0
 
     def _push(self, action: str) -> None:
         """Record the newest action, collapsing consecutive duplicates.
@@ -1359,10 +1390,15 @@ class ClaudeHandler:
             last_event = loop.time()
             flushed_once = False
             idle_killed = False
-            stderr_tail: deque[str] = deque(maxlen=25)  # recent stderr for error classification
+            # Recent stderr + non-JSON stdout + the last result event feed error
+            # classification: a usage/quota limit often arrives with EMPTY stderr,
+            # as a result event or a plain stdout line, so stderr alone misses it.
+            stderr_tail: deque[str] = deque(maxlen=25)
+            stdout_tail: deque[str] = deque(maxlen=10)
+            result_meta: dict | None = None
 
             async def consume_stdout() -> None:
-                nonlocal final_result, last_event
+                nonlocal final_result, last_event, result_meta
                 assert process.stdout is not None
                 async for raw_line in process.stdout:
                     line = raw_line.decode("utf-8", errors="replace").rstrip()
@@ -1372,16 +1408,15 @@ class ClaudeHandler:
                     try:
                         event = json.loads(line)
                     except json.JSONDecodeError:
+                        stdout_tail.append(line)  # banner / plain-text error line
                         logger.debug("claude stdout (non-json): %s", line[:1000])
                         continue
                     self._log_stream_event(event)
                     tracker.ingest(event)
-                    if (
-                        isinstance(event, dict)
-                        and event.get("type") == "result"
-                        and "result" in event
-                    ):
-                        final_result = event["result"]
+                    if isinstance(event, dict) and event.get("type") == "result":
+                        result_meta = event
+                        if "result" in event:
+                            final_result = event["result"]
 
             async def consume_stderr() -> None:
                 nonlocal last_event
@@ -1411,12 +1446,10 @@ class ClaudeHandler:
                         _kill_process_tree(process)
                         return
                     idle = now - last_event
-                    # Flush every tick once we've been running ≥1 interval, so the
-                    # status appears at the first tick (~PROGRESS_INTERVAL) even if
-                    # the model is still on a long initial think — not only after
-                    # the first event. Runs that finish before the first tick stay
-                    # silent (no tick fired). Keeps elapsed/idle ticking too.
-                    if progress_cb is not None:
+                    # Hold the FIRST update until there's something to show — an
+                    # empty "🔄 Working… · 0 tools" panel looks broken. Once we've
+                    # posted, keep flushing every tick so elapsed/idle stay live.
+                    if progress_cb is not None and (flushed_once or tracker.has_content()):
                         try:
                             await progress_cb(tracker.snapshot(now, idle=idle))
                             flushed_once = True
@@ -1448,9 +1481,11 @@ class ClaudeHandler:
                     # Killed by a signal (deliberate stop / OOM), not a transient
                     # error — do not let the resume policy retry it.
                     return _INTERRUPTED_REPLY
-                # Surface WHY when stderr names a known cause (rate limit, quota,
-                # server error, …) instead of the bare generic apology.
-                reason = _classify_run_error(list(stderr_tail))
+                # Surface WHY when a known cause shows up (usage/quota limit, rate
+                # limit, server error, …) instead of the bare generic apology.
+                reason = _classify_run_error(
+                    list(stderr_tail) + list(stdout_tail) + [_result_error_text(result_meta)]
+                )
                 if reason:
                     return f"{_RUN_FAILURE_PREFIX} ({reason})"
                 return _RUN_FAILURE_PREFIX
@@ -1458,6 +1493,13 @@ class ClaudeHandler:
             if final_result is None:
                 logger.warning("Claude stream ended with no result event.")
                 _mark_finished()
+                # An error result with no text (e.g. a quota limit) lands here, not
+                # in the rc!=0 branch — classify the same signals before giving up.
+                reason = _classify_run_error(
+                    list(stderr_tail) + list(stdout_tail) + [_result_error_text(result_meta)]
+                )
+                if reason:
+                    return f"{_RUN_FAILURE_PREFIX} ({reason})"
                 return "Sorry, I couldn't parse the response."
             # Collapse the live status into a final summary — but only if we
             # ever posted one. Short runs (finished before the first throttle

@@ -319,6 +319,19 @@ def test_tracker_no_subagents_block_without_tasks():
     assert t.snapshot(now=1.0).subagents == ""
 
 
+def test_tracker_has_content_gates_first_post():
+    # Model/usage known but nothing done yet -> no content (don't post an empty
+    # "Working… 0 tools" panel). First real action flips it on.
+    t = _ProgressTracker(start=0.0)
+    assert t.has_content() is False
+    t.ingest({"type": "system", "subtype": "init", "model": "claude-opus-4-8"})
+    t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8",
+              "usage": {"input_tokens": 9, "output_tokens": 1}, "content": []}})
+    assert t.has_content() is False           # meta only, nothing to show
+    t.ingest(_assistant(_tool("Read", file_path="/a/x.py")))
+    assert t.has_content() is True
+
+
 def test_tracker_ctx_warning_at_and_above_threshold(monkeypatch):
     monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
     t = _ProgressTracker(start=0.0)
