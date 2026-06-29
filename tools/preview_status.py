@@ -41,8 +41,21 @@ def tool_error(msg):
         {"type": "tool_result", "is_error": True, "content": msg}]}}
 
 
-# A representative run: model+usage, edits with churn, a long bash command,
-# reads, a skill, two MCP tools, a subagent, todos, an error.
+def task(tool_id, subagent_type, description):
+    # a tool_use BLOCK — wrap in _assistant(...) like tool().
+    return {"type": "tool_use", "name": "Task", "id": tool_id,
+            "input": {"subagent_type": subagent_type, "description": description}}
+
+
+def task_result(tool_use_id, *, is_error=False):
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": tool_use_id,
+         "is_error": is_error, "content": "done"}]}}
+
+
+# A representative run: model+usage, edits with churn, a bash command carrying a
+# secret (redacted), reads, a skill, MCP tools, two subagents (one done / one
+# running), numbered todos, an error — and a context-% high enough to nudge.
 SCENARIO = [
     _assistant(text("Now it's clear — I'll wire the tracker into the daemon and add tests."),
                model="claude-opus-4-8"),
@@ -54,12 +67,15 @@ SCENARIO = [
                     old_string="x", new_string="x\ny\nz")),
     _assistant(tool("Write", file_path="/proj/tools/preview_status.py",
                     content="\n".join(["line"] * 40))),
+    # A secret in the command line must be masked before it reaches Slack.
     _assistant(tool("Bash",
-                    command="sleep 8; cat /tmp/claude-1001/claude-1001/-home-node-proj-claude-slack-bridge/tasks/bszwg699i.output 2>/dev/null | tail -10")),
+                    command="ssh node@host 'T=ogk2r42gpi01pe7vwd4ljgdmhow3ye69vjrfi91asy4n3uyj; for d in 2026-06-25 2026-06-26; do sync $d; done'")),
     _assistant(tool("Skill", skill="superpowers:brainstorming")),
     _assistant(tool("mcp__plugin_playwright_playwright__browser_navigate", url="http://localhost:3000")),
     _assistant(tool("mcp__claude_ai_GoDaddy__domains_suggest", query="example")),
-    _assistant(tool("Task", description="review the diff")),
+    _assistant(task("tu1", "code-reviewer", "review the diff for bugs")),
+    _assistant(task("tu2", "general-purpose", "find every caller of _meta")),
+    task_result("tu1"),                                  # first subagent finishes
     tool_error("pytest: 1 failed in test_progress.py"),
     _assistant(tool("TodoWrite", todos=[
         {"content": "Add per-file churn", "status": "completed"},

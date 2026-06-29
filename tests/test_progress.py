@@ -34,6 +34,16 @@ def _thinking(t: str) -> dict:
     return {"type": "thinking", "thinking": t}
 
 
+def _tool_id(name: str, tool_id: str, **inp) -> dict:
+    return {"type": "tool_use", "name": name, "id": tool_id, "input": inp}
+
+
+def _tool_result(tool_use_id: str, *, is_error: bool = False, content: str = "ok") -> dict:
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": tool_use_id,
+         "is_error": is_error, "content": content}]}}
+
+
 # --- _fmt_duration ---------------------------------------------------------
 
 @pytest.mark.parametrize("seconds,expected", [
@@ -258,6 +268,81 @@ def test_tracker_todos_render_as_checklist():
     assert "⬜ Third task" in todos
 
 
+def test_tracker_todos_numbered_first_on_top():
+    # Rendered in execution order, numbered from the top — the item worked first
+    # reads as 1. (no reversal). Regression for the "lower number on top" ask.
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_assistant(_tool("TodoWrite", todos=[
+        {"content": "Alpha", "status": "in_progress"},
+        {"content": "Beta", "status": "pending"},
+        {"content": "Gamma", "status": "pending"},
+    ])))
+    lines = t.snapshot(now=1.0).todos.splitlines()
+    assert lines[1].startswith("`1.`") and "Alpha" in lines[1]
+    assert lines[2].startswith("`2.`") and "Beta" in lines[2]
+    assert lines[3].startswith("`3.`") and "Gamma" in lines[3]
+
+
+def test_tracker_subagents_block_shows_purpose_and_status():
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_assistant(_tool_id("Task", "tu1",
+                                 subagent_type="code-reviewer", description="review the diff")))
+    t.ingest(_assistant(_tool_id("Task", "tu2",
+                                 subagent_type="general-purpose", description="find callers")))
+    snap = t.snapshot(now=1.0)
+    assert "🤖 *Subagents 0/2*" in snap.subagents
+    assert "🔄 code-reviewer — review the diff" in snap.subagents
+    assert "🔄 general-purpose — find callers" in snap.subagents
+    # purpose also rides on the action line
+    assert "🤖 Subagent `code-reviewer: review the diff`" in snap.live
+
+
+def test_tracker_subagent_status_flips_done_on_result():
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_assistant(_tool_id("Task", "tu1", subagent_type="x", description="do x")))
+    t.ingest(_tool_result("tu1"))                      # its result arrives → done
+    block = t.snapshot(now=1.0).subagents
+    assert "🤖 *Subagents 1/1*" in block
+    assert "✅ x — do x" in block
+
+
+def test_tracker_subagent_error_result_marks_warning():
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_assistant(_tool_id("Task", "tu9", subagent_type="y", description="do y")))
+    t.ingest(_tool_result("tu9", is_error=True, content="boom"))
+    assert "⚠️ y — do y" in t.snapshot(now=1.0).subagents
+
+
+def test_tracker_no_subagents_block_without_tasks():
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_assistant(_tool("Read", file_path="/a/x.py")))
+    assert t.snapshot(now=1.0).subagents == ""
+
+
+def test_tracker_ctx_warning_at_and_above_threshold(monkeypatch):
+    monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
+    t = _ProgressTracker(start=0.0)
+    t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
+        "input_tokens": 500_000, "output_tokens": 1}, "content": []}})  # 500k/1M = 50%
+    assert t.snapshot(now=1.0).live.splitlines()[0].startswith("🟠 context 50%")
+
+
+def test_tracker_no_ctx_warning_below_threshold(monkeypatch):
+    monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
+    t = _ProgressTracker(start=0.0)
+    t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
+        "input_tokens": 300_000, "output_tokens": 1}, "content": []}})  # 30%
+    assert "🟠 context" not in t.snapshot(now=1.0).live
+
+
+def test_tracker_ctx_warning_disabled_when_zero(monkeypatch):
+    monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 0)
+    t = _ProgressTracker(start=0.0)
+    t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
+        "input_tokens": 900_000, "output_tokens": 1}, "content": []}})  # 90%
+    assert "🟠 context" not in t.snapshot(now=1.0).live
+
+
 def test_tracker_dirty_lifecycle():
     t = _ProgressTracker(start=0.0)
     assert t.dirty is False                       # nothing yet
@@ -384,6 +469,19 @@ def test_reporter_renders_todos_as_its_own_section():
     kinds = [b["type"] for b in blocks]
     assert kinds == ["section", "section", "context"]  # todos, actions, tally
     assert "Todos 1/2" in blocks[0]["text"]["text"]    # todos on top now
+
+
+def test_reporter_renders_subagents_as_its_own_section():
+    client = _FakeClient()
+    reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")
+    asyncio.run(reporter(_Progress(
+        live="🔄 working", summary="s", done=False,
+        meta="2 tools · 5s", subagents="🤖 *Subagents 0/1*\n🔄 reviewer — check",
+    )))
+    blocks = client.posts[0]["blocks"]
+    kinds = [b["type"] for b in blocks]
+    assert kinds == ["section", "section", "context"]  # subagents, actions, tally
+    assert "Subagents 0/1" in blocks[0]["text"]["text"]
 
 
 def test_reporter_renders_files_as_its_own_section():
