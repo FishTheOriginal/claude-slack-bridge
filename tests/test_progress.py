@@ -182,6 +182,21 @@ def test_model_context_falls_back_when_config_missing(monkeypatch, tmp_path):
     assert windows["opus"] == 1_000_000 and default == 200_000
 
 
+def test_tracker_synthetic_usage_does_not_clobber_ctx():
+    # A real turn sets ctx to 50%; a following "<synthetic>" mini-turn (≈0 prompt)
+    # must NOT drop ctx_last to 0% — that was the live "% jumping to 5%" bug.
+    t = _ProgressTracker(start=0.0)
+    t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
+        "input_tokens": 1000, "output_tokens": 10,
+        "cache_read_input_tokens": 499000}, "content": []}})          # 500k/1M = 50%
+    assert "ctx 500k/1M (50%)" in t.snapshot(now=1.0).meta
+    t.ingest({"type": "assistant", "message": {"model": "<synthetic>", "usage": {
+        "input_tokens": 2, "output_tokens": 5,
+        "cache_read_input_tokens": 0}, "content": []}})
+    meta = t.snapshot(now=2.0).meta
+    assert "(50%)" in meta and "(0%)" not in meta                     # unchanged by synthetic
+
+
 def test_tracker_model_from_assistant_skips_synthetic():
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "<synthetic>", "content": []}})
