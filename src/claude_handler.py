@@ -1506,10 +1506,11 @@ class ClaudeHandler:
                 if reason:
                     return f"{_RUN_FAILURE_PREFIX} ({reason})"
                 return "Sorry, I couldn't parse the response."
-            # Collapse the live status into a final summary — but only if we
-            # ever posted one. Short runs (finished before the first throttle
-            # tick) never created a status message, so stay silent here too.
-            if progress_cb is not None and flushed_once:
+            # Always emit the done snapshot: a posted live status collapses to the
+            # summary; a fast run that never posted still hands its meta to the
+            # reporter for the reply's meta line (the reporter won't post a new
+            # status message in that case — see _ProgressReporter.__call__).
+            if progress_cb is not None:
                 with contextlib.suppress(Exception):
                     await progress_cb(tracker.snapshot(loop.time(), done=True))
             _mark_finished()

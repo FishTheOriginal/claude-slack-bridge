@@ -512,6 +512,16 @@ def test_reporter_renders_todos_as_its_own_section():
     assert "Todos 1/2" in blocks[0]["text"]["text"]    # todos on top now
 
 
+def test_reporter_fast_run_keeps_meta_without_posting_status():
+    # A fast run finishes before any live status was posted: the done snapshot
+    # must capture meta (for the reply line) but NOT spawn a new status message.
+    client = _FakeClient()
+    reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")
+    asyncio.run(reporter(_Progress(live="x", summary="✅ Done", done=True, meta="2 read · 3s")))
+    assert client.posts == [] and client.updates == []   # stayed silent
+    assert reporter.last_meta == "2 read · 3s"            # meta still captured
+
+
 def test_reporter_remembers_last_meta_for_reply():
     # The reporter keeps the latest meta so the daemon can reuse the same line
     # under the final reply (DRY with the live status block).
