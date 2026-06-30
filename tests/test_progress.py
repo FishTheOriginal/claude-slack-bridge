@@ -360,28 +360,31 @@ def test_tracker_has_content_gates_first_post():
     assert t.has_content() is True
 
 
-def test_ctx_icon_bands(monkeypatch):
-    monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
-    assert claude_handler._ctx_icon(10) == "🟢"   # < 0.6*45 = 27
-    assert claude_handler._ctx_icon(30) == "🟡"   # 27..45 — the band the user never saw
-    assert claude_handler._ctx_icon(50) == "🔴"   # 45..80 — red from the warn line
-    assert claude_handler._ctx_icon(85) == "🚨"   # >= 80 — critical
+def test_ctx_icon_bands():
+    # Independent of CTX_WARN_PCT. 🟢 0–40 · 🟡 41–50 · 🟠 51–60 · 🔴 61–80 · 🚨 81+
+    assert claude_handler._ctx_icon(40) == "🟢"
+    assert claude_handler._ctx_icon(41) == "🟡"
+    assert claude_handler._ctx_icon(50) == "🟡"
+    assert claude_handler._ctx_icon(51) == "🟠"
+    assert claude_handler._ctx_icon(60) == "🟠"
+    assert claude_handler._ctx_icon(61) == "🔴"
+    assert claude_handler._ctx_icon(80) == "🔴"
+    assert claude_handler._ctx_icon(81) == "🚨"
 
 
-def test_meta_ctx_readout_carries_health_icon(monkeypatch):
-    monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
+def test_meta_ctx_readout_carries_health_icon():
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
-        "input_tokens": 300_000, "output_tokens": 1}, "content": []}})  # 30% -> yellow
-    assert "🟡 ctx 300k/1M (30%)" in t.snapshot(now=1.0).meta
+        "input_tokens": 450_000, "output_tokens": 1}, "content": []}})  # 45% -> yellow
+    assert "🟡 ctx 450k/1M (45%)" in t.snapshot(now=1.0).meta
 
 
-def test_tracker_ctx_warning_at_and_above_threshold(monkeypatch):
-    monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
+def test_tracker_ctx_warning_at_and_above_threshold():
+    # 55% >= default CTX_WARN_PCT (51) -> nudge fires; icon is 🟠 (51–60 band).
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
-        "input_tokens": 500_000, "output_tokens": 1}, "content": []}})  # 500k/1M = 50%
-    assert t.snapshot(now=1.0).live.splitlines()[0].startswith("🔴 context 50%")
+        "input_tokens": 550_000, "output_tokens": 1}, "content": []}})  # 550k/1M = 55%
+    assert t.snapshot(now=1.0).live.splitlines()[0].startswith("🟠 context 55%")
 
 
 def test_tracker_no_ctx_warning_below_threshold(monkeypatch):
