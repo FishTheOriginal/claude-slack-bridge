@@ -44,6 +44,8 @@ def _default_record() -> dict[str, Any]:
         "in_flight": False,
         "pid": None,
         "channel": None,
+        "ctx_pct": None,     # last run's context % of the model window
+        "ctx_nudged": False,  # already nudged the user to start a fresh session
     }
 
 
@@ -93,6 +95,8 @@ def upsert(
     channel: str | None = None,
     in_flight: bool | None = None,
     pid: Any = _UNSET,
+    ctx_pct: Any = _UNSET,
+    ctx_nudged: bool | None = None,
     path: Path | None = None,
 ) -> dict[str, dict]:
     """Merge the provided fields into ``thread_ts``'s record and persist.
@@ -118,6 +122,10 @@ def upsert(
         record["in_flight"] = in_flight
     if pid is not _UNSET:
         record["pid"] = pid
+    if ctx_pct is not _UNSET:
+        record["ctx_pct"] = ctx_pct
+    if ctx_nudged is not None:
+        record["ctx_nudged"] = ctx_nudged
     data[thread_ts] = record
     save(data, path)
     return data
