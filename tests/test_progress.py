@@ -313,6 +313,19 @@ def test_tracker_subagent_error_result_marks_warning():
     assert "⚠️ y — do y" in t.snapshot(now=1.0).subagents
 
 
+def test_tracker_agent_tool_counts_as_subagent():
+    # This environment launches subagents via the "Agent" tool, not "Task" —
+    # both must populate the subagents block. Regression for an empty block.
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_assistant(_tool_id("Agent", "ag1", subagent_type="Explore", description="map the repo")))
+    snap = t.snapshot(now=1.0)
+    assert "🤖 *Subagents 0/1*" in snap.subagents
+    assert "🔄 Explore — map the repo" in snap.subagents
+    assert "🤖 1 subagent" in snap.meta
+    t.ingest(_tool_result("ag1"))
+    assert "✅ Explore — map the repo" in t.snapshot(now=2.0).subagents
+
+
 def test_tracker_no_subagents_block_without_tasks():
     t = _ProgressTracker(start=0.0)
     t.ingest(_assistant(_tool("Read", file_path="/a/x.py")))

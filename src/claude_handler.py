@@ -336,10 +336,14 @@ _TOOL_VERB: dict[str, tuple[str, str]] = {
     "WebFetch": ("🌐", "Fetching"),
     "WebSearch": ("🌐", "Searching"),
     "Task": ("🤖", "Subagent"),
+    "Agent": ("🤖", "Subagent"),
     "TodoWrite": ("📝", "Planning"),
 }
 # Tools that mutate files — counted toward the "N files changed" tally.
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+# Tools that launch a subagent — the CLI uses "Task", this environment uses
+# "Agent"; both carry subagent_type/description/prompt.
+_SUBAGENT_TOOLS = frozenset({"Task", "Agent"})
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -705,7 +709,7 @@ class _ProgressTracker:
         inp = block.get("input", {}) or {}
         self._tool_count += 1
         self._tool_counts[name] = self._tool_counts.get(name, 0) + 1
-        if name == "Task":
+        if name in _SUBAGENT_TOOLS:
             self._subagents += 1
             # description is the short purpose; fall back to the first prompt line.
             desc = (inp.get("description") or "").strip()
@@ -753,7 +757,7 @@ class _ProgressTracker:
             self._reads += 1
             path = inp.get("file_path") or ""
             arg = f"`{os.path.basename(path)}`" if path else ""
-        elif name == "Task":
+        elif name in _SUBAGENT_TOOLS:
             run = self._subagent_runs[-1] if self._subagent_runs else {}
             label = run.get("type") or "subagent"
             if run.get("desc"):
