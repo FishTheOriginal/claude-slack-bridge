@@ -364,8 +364,8 @@ def test_ctx_icon_bands(monkeypatch):
     monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
     assert claude_handler._ctx_icon(10) == "🟢"   # < 0.6*45 = 27
     assert claude_handler._ctx_icon(30) == "🟡"   # 27..45 — the band the user never saw
-    assert claude_handler._ctx_icon(50) == "🟠"   # 45..80
-    assert claude_handler._ctx_icon(85) == "🔴"   # >= 80
+    assert claude_handler._ctx_icon(50) == "🔴"   # 45..80 — red from the warn line
+    assert claude_handler._ctx_icon(85) == "🚨"   # >= 80 — critical
 
 
 def test_meta_ctx_readout_carries_health_icon(monkeypatch):
@@ -381,7 +381,7 @@ def test_tracker_ctx_warning_at_and_above_threshold(monkeypatch):
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
         "input_tokens": 500_000, "output_tokens": 1}, "content": []}})  # 500k/1M = 50%
-    assert t.snapshot(now=1.0).live.splitlines()[0].startswith("🟠 context 50%")
+    assert t.snapshot(now=1.0).live.splitlines()[0].startswith("🔴 context 50%")
 
 
 def test_tracker_no_ctx_warning_below_threshold(monkeypatch):
@@ -389,7 +389,7 @@ def test_tracker_no_ctx_warning_below_threshold(monkeypatch):
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
         "input_tokens": 300_000, "output_tokens": 1}, "content": []}})  # 30%
-    assert "🟠 context" not in t.snapshot(now=1.0).live
+    assert "consider starting a new session" not in t.snapshot(now=1.0).live
 
 
 def test_tracker_ctx_warning_disabled_when_zero(monkeypatch):
@@ -397,7 +397,7 @@ def test_tracker_ctx_warning_disabled_when_zero(monkeypatch):
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
         "input_tokens": 900_000, "output_tokens": 1}, "content": []}})  # 90%
-    assert "🟠 context" not in t.snapshot(now=1.0).live
+    assert "consider starting a new session" not in t.snapshot(now=1.0).live
 
 
 def test_tracker_dirty_lifecycle():

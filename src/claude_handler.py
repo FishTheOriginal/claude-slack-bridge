@@ -64,7 +64,7 @@ IDLE_HINT = float(os.environ.get("IDLE_HINT_SECONDS", "30"))
 CTX_WARN_PCT = int(os.environ.get("CTX_WARN_PCT", "45"))
 # When a thread's context is at/above CTX_WARN_PCT, append a one-off note to the
 # next turn's prompt so the agent reminds the user (in its own voice) to wrap up
-# and continue in a fresh session. Off => only the silent 🟠 status indicator.
+# and continue in a fresh session. Off => only the silent context-fill indicator.
 CTX_NUDGE_AGENT = os.environ.get("CTX_NUDGE_AGENT", "true").strip().lower() not in (
     "0", "false", "no", "off",
 )
@@ -79,12 +79,12 @@ _CTX_NUDGE_NOTE = (
 
 
 def _ctx_icon(pct: int) -> str:
-    """Traffic-light for context fill, keyed to CTX_WARN_PCT: 🟢 healthy → 🟡
-    approaching → 🟠 at/over the nudge line → 🔴 critical."""
+    """Context-fill indicator, keyed to CTX_WARN_PCT: 🟢 healthy → 🟡 approaching
+    → 🔴 at/over the nudge line → 🚨 critical (>=80%)."""
     if pct >= 80:
-        return "🔴"
+        return "🚨"
     if CTX_WARN_PCT > 0 and pct >= CTX_WARN_PCT:
-        return "🟠"
+        return "🔴"
     if CTX_WARN_PCT > 0 and pct >= CTX_WARN_PCT * 0.6:
         return "🟡"
     return "🟢"
