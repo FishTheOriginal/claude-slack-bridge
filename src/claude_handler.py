@@ -62,6 +62,20 @@ IDLE_HINT = float(os.environ.get("IDLE_HINT_SECONDS", "30"))
 # status nudges the user to start a fresh session/thread (long contexts get
 # slower, pricier and more error-prone). Set CTX_WARN_PCT=0 to disable.
 CTX_WARN_PCT = int(os.environ.get("CTX_WARN_PCT", "45"))
+# When a thread's context is at/above CTX_WARN_PCT, append a one-off note to the
+# next turn's prompt so the agent reminds the user (in its own voice) to wrap up
+# and continue in a fresh session. Off => only the silent 🟠 status indicator.
+CTX_NUDGE_AGENT = os.environ.get("CTX_NUDGE_AGENT", "true").strip().lower() not in (
+    "0", "false", "no", "off",
+)
+# Appended to the turn's prompt (active turn, not system prompt — more reliably
+# acted on). {pct} is the thread's last-known context %.
+_CTX_NUDGE_NOTE = (
+    "\n\n[context: this session is ~{pct}% full and getting heavy. Remind the user "
+    "it's a good time to reach a checkpoint and continue in a fresh session, and "
+    "help make it easy — briefly offer a handoff. Your part is to remind and help, "
+    "not to switch anything yourself.]"
+)
 
 # A progress callback receives an immutable snapshot of run progress and pushes
 # it to Slack (create/edit a status message). Owned by the daemon; the handler
@@ -1040,6 +1054,23 @@ class ClaudeHandler:
     # Public API
     # ------------------------------------------------------------------
 
+    def _maybe_ctx_nudge(self, thread_ts: str | None, prompt: str) -> str:
+        """Append the one-off context note when this thread is at/above the limit.
+
+        Reads the thread's last-known ``ctx_pct`` (persisted at the end of each
+        run); when it's >= CTX_WARN_PCT and the thread hasn't been nudged yet, the
+        note is appended and ``ctx_nudged`` is set so it fires at most once.
+        """
+        if not (CTX_NUDGE_AGENT and CTX_WARN_PCT > 0 and thread_ts):
+            return prompt
+        rec = session_store.load(self._store_path).get(thread_ts) or {}
+        pct = rec.get("ctx_pct")
+        if not isinstance(pct, int) or pct < CTX_WARN_PCT or rec.get("ctx_nudged"):
+            return prompt
+        session_store.upsert(thread_ts, ctx_nudged=True, path=self._store_path)
+        logger.info("ctx nudge appended for thread %s at %d%%", thread_ts, pct)
+        return prompt + _CTX_NUDGE_NOTE.format(pct=pct)
+
     async def handle_message(
         self, channel: str, message_ts: str, text: str,
         files: list[tuple[str, str]] | None = None,
@@ -1087,7 +1118,7 @@ class ClaudeHandler:
 
         if session_id and _jsonl_path(project_dir, session_id).exists():
             logger.info("Resuming session %s for thread %s", session_id, thread_ts)
-            prompt = _append_attachment_note(text, files or [])
+            prompt = self._maybe_ctx_nudge(thread_ts, _append_attachment_note(text, files or []))
             cmd = self._build_cmd(resume=session_id, plugin_dir=plugin_dir)
             reply = await self._run_claude(
                 cmd, prompt, cwd=project_dir, thread_ts=thread_ts, channel=channel,
@@ -1517,6 +1548,12 @@ class ClaudeHandler:
                 with contextlib.suppress(Exception):
                     await progress_cb(tracker.snapshot(loop.time(), done=True))
             _mark_finished()
+            if thread_ts is not None:
+                pct = tracker._ctx_pct()  # remember for next turn's nudge decision
+                if pct is not None:
+                    session_store.upsert(
+                        thread_ts, ctx_pct=pct, path=self._store_path
+                    )
             return final_result
         finally:
             if thread_ts is not None:

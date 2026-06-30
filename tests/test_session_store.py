@@ -66,6 +66,7 @@ class TestUpsert:
         assert data["T1"] == {
             "session_id": "s1", "cwd": "/c",
             "plugin_dir": None, "in_flight": False, "pid": None, "channel": None,
+            "ctx_pct": None, "ctx_nudged": False,
         }
 
     def test_merges_only_provided_fields(self, tmp_path):
@@ -101,3 +102,16 @@ class TestUpsert:
 def test_sessions_path_is_under_repo_data_dir():
     assert session_store.SESSIONS_PATH.name == "sessions.json"
     assert session_store.SESSIONS_PATH.parent.name == "data"
+
+
+def test_upsert_ctx_fields_and_defaults(tmp_path):
+    path = _p(tmp_path)
+    session_store.upsert("T", ctx_pct=55, path=path)
+    rec = session_store.load(path)["T"]
+    assert rec["ctx_pct"] == 55 and rec["ctx_nudged"] is False
+    session_store.upsert("T", ctx_nudged=True, path=path)
+    assert session_store.load(path)["T"]["ctx_nudged"] is True
+    # omitting them leaves both untouched
+    session_store.upsert("T", in_flight=True, path=path)
+    rec = session_store.load(path)["T"]
+    assert rec["ctx_pct"] == 55 and rec["ctx_nudged"] is True

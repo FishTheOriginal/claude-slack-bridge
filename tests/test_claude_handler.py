@@ -372,6 +372,37 @@ class TestRunClaudeErrorClassification:
         assert "usage limit" in reply
 
 
+class TestCtxNudge:
+    """The one-off context note appended to the next turn when ctx >= threshold."""
+
+    def _handler(self, tmp_path):
+        return ClaudeHandler(FakeSlackClient(), store_path=_store(tmp_path))
+
+    def test_no_nudge_below_threshold(self, tmp_path):
+        h = self._handler(tmp_path)
+        session_store.upsert("T", ctx_pct=30, path=h._store_path)
+        assert h._maybe_ctx_nudge("T", "hi") == "hi"
+
+    def test_nudge_once_at_or_above_threshold(self, tmp_path):
+        h = self._handler(tmp_path)
+        session_store.upsert("T", ctx_pct=60, path=h._store_path)
+        out = h._maybe_ctx_nudge("T", "hi")
+        assert out.startswith("hi") and "60%" in out and "fresh session" in out
+        assert session_store.load(h._store_path)["T"]["ctx_nudged"] is True
+        assert h._maybe_ctx_nudge("T", "hi") == "hi"   # only once
+
+    def test_no_nudge_when_disabled(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(claude_handler, "CTX_NUDGE_AGENT", False)
+        h = self._handler(tmp_path)
+        session_store.upsert("T", ctx_pct=90, path=h._store_path)
+        assert h._maybe_ctx_nudge("T", "hi") == "hi"
+
+    def test_no_nudge_without_ctx_or_thread(self, tmp_path):
+        h = self._handler(tmp_path)
+        assert h._maybe_ctx_nudge("T", "hi") == "hi"   # no record yet
+        assert h._maybe_ctx_nudge(None, "hi") == "hi"  # no thread_ts
+
+
 class TestJsonlPath:
     def test_encodes_cwd_with_dashes(self):
         p = claude_handler._jsonl_path("/home/node/proj/x", "sid-1")
