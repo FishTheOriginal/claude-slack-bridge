@@ -127,6 +127,11 @@ class _ProgressReporter:
         # final reply (see _post_response). Non-empty snapshots only.
         if getattr(progress, "meta", ""):
             self.last_meta = progress.meta
+        # Fast run: it finished before any live status was posted, so we keep its
+        # meta (above) for the reply line but do NOT spawn a brand-new "done"
+        # status message — that would be the spam short runs are meant to avoid.
+        if progress.done and self._status_ts is None:
+            return
         # Done -> "✅ Done" headline on top, then the FULL live view kept below
         # (todos, actions, files, grey resources) — not collapsed to one line.
         if progress.done:

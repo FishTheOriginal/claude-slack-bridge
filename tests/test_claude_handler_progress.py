@@ -142,8 +142,10 @@ def test_idle_run_is_killed_and_returns_timeout_reply(tmp_path, monkeypatch):
     assert fake._stop.is_set()  # the watchdog killed it
 
 
-def test_short_run_emits_no_progress(tmp_path, monkeypatch):
-    # Finishes before the first throttle tick -> no status message created.
+def test_short_run_emits_only_done_snapshot(tmp_path, monkeypatch):
+    # Finishes before the first throttle tick -> no live flush. The done snapshot
+    # is still emitted once so the reporter can capture meta for the reply line;
+    # the reporter itself stays silent (no status post) — see test_progress.py.
     monkeypatch.setattr(claude_handler, "PROGRESS_INTERVAL", 5.0)
     monkeypatch.setattr(claude_handler, "IDLE_TIMEOUT", 1000.0)
 
@@ -161,7 +163,7 @@ def test_short_run_emits_no_progress(tmp_path, monkeypatch):
     ))
 
     assert reply == "quick"
-    assert calls == []  # silent: no flush, no final summary
+    assert len(calls) == 1 and calls[0].done is True  # only the done snapshot (meta)
 
 
 def test_handle_message_forwards_progress_cb(tmp_path, monkeypatch):
