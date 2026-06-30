@@ -55,6 +55,16 @@ _TERMINAL_ERRORS: frozenset[str] = _RUN_FAILURE_SENTINELS | {
 }
 
 
+def _reporter_meta(reporter: "Any | None") -> str:
+    """The run's final meta line from its reporter (empty when no reporter).
+
+    The reporter is the run's meta authority: _run_claude always hands it a
+    terminal done snapshot (even for fast runs that never posted a status), so
+    last_meta is set by the time the reply is delivered.
+    """
+    return reporter.last_meta if reporter is not None else ""
+
+
 def _meta_context_block(meta: str) -> "dict | None":
     """The muted (small, grey) context block for the meta/stats line.
 
@@ -369,8 +379,7 @@ class SlackDaemon:
                 if reporter and response in _TERMINAL_ERRORS:
                     await reporter.delete()
                 await self._deliver_response(
-                    channel, message_ts, response,
-                    meta=reporter.last_meta if reporter else "",
+                    channel, message_ts, response, meta=_reporter_meta(reporter),
                 )
         except Exception as exc:
             logger.error("Error handling top-level message %s: %s", message_ts, exc)
@@ -409,8 +418,7 @@ class SlackDaemon:
                 if reporter and response in _TERMINAL_ERRORS:
                     await reporter.delete()
                 await self._deliver_response(
-                    channel, thread_ts, response,
-                    meta=reporter.last_meta if reporter else "",
+                    channel, thread_ts, response, meta=_reporter_meta(reporter),
                 )
         except Exception as exc:
             logger.error("Error in thread continuation %s: %s", thread_ts, exc)
