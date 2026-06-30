@@ -360,6 +360,22 @@ def test_tracker_has_content_gates_first_post():
     assert t.has_content() is True
 
 
+def test_ctx_icon_bands(monkeypatch):
+    monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
+    assert claude_handler._ctx_icon(10) == "🟢"   # < 0.6*45 = 27
+    assert claude_handler._ctx_icon(30) == "🟡"   # 27..45 — the band the user never saw
+    assert claude_handler._ctx_icon(50) == "🟠"   # 45..80
+    assert claude_handler._ctx_icon(85) == "🔴"   # >= 80
+
+
+def test_meta_ctx_readout_carries_health_icon(monkeypatch):
+    monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
+    t = _ProgressTracker(start=0.0)
+    t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
+        "input_tokens": 300_000, "output_tokens": 1}, "content": []}})  # 30% -> yellow
+    assert "🟡 ctx 300k/1M (30%)" in t.snapshot(now=1.0).meta
+
+
 def test_tracker_ctx_warning_at_and_above_threshold(monkeypatch):
     monkeypatch.setattr(claude_handler, "CTX_WARN_PCT", 45)
     t = _ProgressTracker(start=0.0)

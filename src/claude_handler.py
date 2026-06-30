@@ -77,6 +77,18 @@ _CTX_NUDGE_NOTE = (
     "not to switch anything yourself.]"
 )
 
+
+def _ctx_icon(pct: int) -> str:
+    """Traffic-light for context fill, keyed to CTX_WARN_PCT: 🟢 healthy → 🟡
+    approaching → 🟠 at/over the nudge line → 🔴 critical."""
+    if pct >= 80:
+        return "🔴"
+    if CTX_WARN_PCT > 0 and pct >= CTX_WARN_PCT:
+        return "🟠"
+    if CTX_WARN_PCT > 0 and pct >= CTX_WARN_PCT * 0.6:
+        return "🟡"
+    return "🟢"
+
 # A progress callback receives an immutable snapshot of run progress and pushes
 # it to Slack (create/edit a status message). Owned by the daemon; the handler
 # only decides *when* to call it (throttled aggregation + a final summary).
@@ -934,9 +946,11 @@ class _ProgressTracker:
         if self._tok_out or self._tok_in:
             line_b.append(self._tokens_str())
         pct = self._ctx_pct()
-        if pct is not None:  # used/window AND % (window is per-model, so % stays sane)
+        if pct is not None:  # icon + used/window + % (window is per-model, so % stays sane)
             window = _model_context(self._model)
-            line_b.append(f"ctx {_fmt_tokens(self._ctx_last)}/{_fmt_tokens(window)} ({pct}%)")
+            line_b.append(
+                f"{_ctx_icon(pct)} ctx {_fmt_tokens(self._ctx_last)}/{_fmt_tokens(window)} ({pct}%)"
+            )
         if self._turns:
             line_b.append(f"{self._turns} turn{'s' if self._turns != 1 else ''}")
         if self._model:
@@ -983,7 +997,7 @@ class _ProgressTracker:
             lines.insert(0, f"⏳ idle {_fmt_duration(idle)} — still on the current step")
         pct = self._ctx_pct()
         if CTX_WARN_PCT > 0 and pct is not None and pct >= CTX_WARN_PCT:
-            lines.insert(0, f"🟠 context {pct}% — consider starting a new session/thread")
+            lines.insert(0, f"{_ctx_icon(pct)} context {pct}% — consider starting a new session/thread")
         live = "\n".join(lines) if lines else "🔄 Working…"
         return _Progress(
             live=live, meta=self._meta(elapsed), todos=self._todos_block(),
@@ -1402,6 +1416,10 @@ class ClaudeHandler:
             stdout_tail: deque[str] = deque(maxlen=10)
             result_meta: dict | None = None
 
+            def _error_signals() -> list[str]:
+                """All the text a failed run can carry, for _classify_run_error."""
+                return list(stderr_tail) + list(stdout_tail) + [_result_error_text(result_meta)]
+
             async def consume_stdout() -> None:
                 nonlocal final_result, last_event, result_meta
                 assert process.stdout is not None
@@ -1488,9 +1506,7 @@ class ClaudeHandler:
                     return _INTERRUPTED_REPLY
                 # Surface WHY when a known cause shows up (usage/quota limit, rate
                 # limit, server error, …) instead of the bare generic apology.
-                reason = _classify_run_error(
-                    list(stderr_tail) + list(stdout_tail) + [_result_error_text(result_meta)]
-                )
+                reason = _classify_run_error(_error_signals())
                 if reason:
                     return f"{_RUN_FAILURE_PREFIX} ({reason})"
                 return _RUN_FAILURE_PREFIX
@@ -1500,9 +1516,7 @@ class ClaudeHandler:
                 _mark_finished()
                 # An error result with no text (e.g. a quota limit) lands here, not
                 # in the rc!=0 branch — classify the same signals before giving up.
-                reason = _classify_run_error(
-                    list(stderr_tail) + list(stdout_tail) + [_result_error_text(result_meta)]
-                )
+                reason = _classify_run_error(_error_signals())
                 if reason:
                     return f"{_RUN_FAILURE_PREFIX} ({reason})"
                 return "Sorry, I couldn't parse the response."
