@@ -1,9 +1,10 @@
 """Outbound attachment delivery: @@attach upload + marker stripping in the daemon."""
 
 import asyncio
+import types
 from unittest.mock import AsyncMock, patch
 
-from slack_daemon import SlackDaemon
+from slack_daemon import SlackDaemon, _meta_context_block
 
 
 def _run_deliver(channel, thread_ts, response, *, fake_post, upload_return):
@@ -33,7 +34,7 @@ class TestDeliverResponse:
     def test_uploads_existing_path_strips_marker_and_posts_remainder(self, tmp_path):
         posted = {}
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             posted["channel"] = channel
             posted["thread_ts"] = thread_ts
             posted["text"] = text
@@ -62,7 +63,7 @@ class TestDeliverResponse:
         # when the path is bogus, and upload_files is still called with it.
         posted = {}
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             posted["text"] = text
 
         missing = tmp_path / "nope.png"  # never created
@@ -79,7 +80,7 @@ class TestDeliverResponse:
     def test_no_markers_posts_full_text_no_upload(self):
         posted = {}
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             posted["text"] = text
 
         up = _run_deliver(
@@ -92,7 +93,7 @@ class TestDeliverResponse:
     def test_reply_only_marker_posts_nothing(self, tmp_path):
         post_calls = []
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             post_calls.append(text)
 
         chart = tmp_path / "only.png"
@@ -105,3 +106,40 @@ class TestDeliverResponse:
 
         up.assert_awaited_once()
         assert post_calls == []  # no text remained, so no chat_postMessage
+
+
+def _post_with_capture(meta: str):
+    """Run the REAL _post_response with a capturing client; return posted kwargs."""
+    async def _main():
+        posts: list[dict] = []
+
+        class _C:
+            async def chat_postMessage(self, **kw):
+                posts.append(kw)
+                return {"ts": "1"}
+
+        d = SlackDaemon(bot_token="xoxb-test", app_token="xapp-test")
+        d._app = types.SimpleNamespace(client=_C())  # stub the bolt app's client
+        await d._post_response("C1", "T1", "hello world", meta=meta)
+        return posts
+
+    return asyncio.run(_main())
+
+
+class TestReplyMetaLine:
+    def test_meta_appended_as_context_block_under_last_message(self):
+        posts = _post_with_capture("2 bash · 1m02s")
+        assert posts, "expected a post"
+        last = posts[-1]["blocks"]
+        assert last[-1]["type"] == "context"            # dimmed, under the reply
+        assert last[-1]["elements"][0]["text"] == "2 bash · 1m02s"
+
+    def test_no_meta_means_no_context_block(self):
+        posts = _post_with_capture("")
+        assert all(b["type"] != "context" for b in posts[-1]["blocks"])
+
+    def test_meta_context_block_helper(self):
+        assert _meta_context_block("") is None
+        blk = _meta_context_block("a · b")
+        assert blk["type"] == "context"
+        assert blk["elements"][0]["text"] == "a · b"
