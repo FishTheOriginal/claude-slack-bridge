@@ -484,6 +484,16 @@ def test_reporter_renders_todos_as_its_own_section():
     assert "Todos 1/2" in blocks[0]["text"]["text"]    # todos on top now
 
 
+def test_reporter_remembers_last_meta_for_reply():
+    # The reporter keeps the latest meta so the daemon can reuse the same line
+    # under the final reply (DRY with the live status block).
+    client = _FakeClient()
+    reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")
+    asyncio.run(reporter(_Progress(live="x", summary="s", done=False, meta="2 read · 5s")))
+    asyncio.run(reporter(_Progress(live="y", summary="s", done=True, meta="3 read · 9s")))
+    assert reporter.last_meta == "3 read · 9s"
+
+
 def test_reporter_renders_subagents_as_its_own_section():
     client = _FakeClient()
     reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")

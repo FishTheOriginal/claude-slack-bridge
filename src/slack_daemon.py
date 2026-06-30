@@ -55,6 +55,18 @@ _TERMINAL_ERRORS: frozenset[str] = _RUN_FAILURE_SENTINELS | {
 }
 
 
+def _meta_context_block(meta: str) -> "dict | None":
+    """The muted (small, grey) context block for the meta/stats line.
+
+    Shared by the live status message and the final reply so both render the
+    exact same dimmed line — Slack context blocks are the only native muted look
+    (mrkdwn has no per-word colour). Returns None when there's no meta to show.
+    """
+    if not meta:
+        return None
+    return {"type": "context", "elements": [{"type": "mrkdwn", "text": meta}]}
+
+
 class _ProgressReporter:
     """Posts and live-edits ONE Slack status message for a running Claude job.
 
@@ -81,6 +93,7 @@ class _ProgressReporter:
         self._on_status_posted = on_status_posted
         self._status_ts: str | None = None
         self.posted_ts: str | None = None  # set on first post; kept after delete
+        self.last_meta: str = ""           # latest meta line, reused under the reply
 
     @property
     def present(self) -> bool:
@@ -104,14 +117,16 @@ class _ProgressReporter:
         blocks.append(section(progress.live))             # recent actions
         if getattr(progress, "files", ""):
             blocks.append(section(progress.files))
-        if progress.meta:
-            blocks.append({                               # grey, small, but visible
-                "type": "context",
-                "elements": [{"type": "mrkdwn", "text": progress.meta}],
-            })
+        meta_block = _meta_context_block(progress.meta)
+        if meta_block:
+            blocks.append(meta_block)                      # grey, small, but visible
         return blocks
 
     async def __call__(self, progress: Any) -> None:
+        # Remember the latest meta so the daemon can reuse the SAME line under the
+        # final reply (see _post_response). Non-empty snapshots only.
+        if getattr(progress, "meta", ""):
+            self.last_meta = progress.meta
         # Done -> "✅ Done" headline on top, then the FULL live view kept below
         # (todos, actions, files, grey resources) — not collapsed to one line.
         if progress.done:
@@ -348,7 +363,10 @@ class SlackDaemon:
             else:
                 if reporter and response in _TERMINAL_ERRORS:
                     await reporter.delete()
-                await self._deliver_response(channel, message_ts, response)
+                await self._deliver_response(
+                    channel, message_ts, response,
+                    meta=reporter.last_meta if reporter else "",
+                )
         except Exception as exc:
             logger.error("Error handling top-level message %s: %s", message_ts, exc)
             if reporter:
@@ -385,7 +403,10 @@ class SlackDaemon:
             else:
                 if reporter and response in _TERMINAL_ERRORS:
                     await reporter.delete()
-                await self._deliver_response(channel, thread_ts, response)
+                await self._deliver_response(
+                    channel, thread_ts, response,
+                    meta=reporter.last_meta if reporter else "",
+                )
         except Exception as exc:
             logger.error("Error in thread continuation %s: %s", thread_ts, exc)
             if reporter:
@@ -399,12 +420,16 @@ class SlackDaemon:
             self._trigger_to_thread.pop(trigger_ts, None)
             self._active_threads.discard(thread_ts)
 
-    async def _deliver_response(self, channel: str, thread_ts: str, response: str) -> None:
+    async def _deliver_response(
+        self, channel: str, thread_ts: str, response: str, meta: str = "",
+    ) -> None:
         """Upload any ``@@attach`` files from *response*, then post the rest.
 
         Marker lines are parsed out, existing paths are ``files_upload_v2``'d into
         the thread, and the cleaned text is posted via ``_post_response``. When no
-        text remains after stripping, no text message is posted.
+        text remains after stripping, no text message is posted. *meta* is the
+        run's stats line, appended below the last reply message (same dimmed block
+        as the live status).
         """
         text, paths = attachments.parse_attach_markers(response)
         if paths:
@@ -412,7 +437,7 @@ class SlackDaemon:
                 self._app.client, channel=channel, thread_ts=thread_ts, paths=paths
             )
         if text:
-            await self._post_response(channel, thread_ts, text)
+            await self._post_response(channel, thread_ts, text, meta=meta)
 
     async def _add_stop_reaction(self, channel: str, trigger_ts: str) -> None:
         """Add the 🛑 reaction marking a run as stoppable. Best-effort."""
@@ -432,13 +457,21 @@ class SlackDaemon:
         except Exception as exc:
             logger.warning("Failed to remove stop reaction on %s: %s", trigger_ts, exc)
 
-    async def _post_response(self, channel: str, thread_ts: str, text: str) -> None:
+    async def _post_response(
+        self, channel: str, thread_ts: str, text: str, meta: str = "",
+    ) -> None:
         """Post a response to Slack, rendering Markdown via a markdown block.
 
         Long replies are split under Slack's per-message markdown limit; each
-        piece is posted in the same thread.
+        piece is posted in the same thread. *meta* (when present) is appended as a
+        dimmed context block under the LAST piece — the same block the live status
+        uses, via _meta_context_block.
         """
-        for payload in build_markdown_payloads(text):
+        payloads = build_markdown_payloads(text)
+        meta_block = _meta_context_block(meta)
+        if meta_block and payloads:
+            payloads[-1].setdefault("blocks", []).append(meta_block)
+        for payload in payloads:
             try:
                 await self._app.client.chat_postMessage(
                     channel=channel, thread_ts=thread_ts, **payload

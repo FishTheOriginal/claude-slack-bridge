@@ -63,7 +63,7 @@ class TestReactionLifecycle:
         async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None):
             return "the reply"
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             return None
 
         monkeypatch.setattr(d._claude, "handle_message", fake_handle_message)
@@ -85,7 +85,7 @@ class TestReactionLifecycle:
         async def fake_reply(channel, thread_ts, text, files=None, progress_cb=None):
             return "reply"
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             return None
 
         monkeypatch.setattr(d._claude, "handle_thread_reply", fake_reply)
@@ -192,7 +192,7 @@ class TestStoppedSuppression:
 
         posted = []
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             posted.append((thread_ts, text))
 
         monkeypatch.setattr(d._claude, "handle_message", fake_handle_message)
@@ -211,7 +211,7 @@ class TestStoppedSuppression:
 
         posted = []
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             posted.append((thread_ts, text))
 
         monkeypatch.setattr(d._claude, "handle_message", fake_handle_message)
@@ -248,7 +248,7 @@ class TestStoppedSuppression:
 
         posted = []
 
-        async def fake_post(channel, thread_ts, text):
+        async def fake_post(channel, thread_ts, text, meta=""):
             posted.append((thread_ts, text))
 
         monkeypatch.setattr(d._claude, "handle_thread_reply", fake_reply)
