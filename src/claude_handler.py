@@ -60,8 +60,10 @@ PROGRESS_ACTIONS = int(os.environ.get("PROGRESS_ACTIONS", "99"))
 IDLE_HINT = float(os.environ.get("IDLE_HINT_SECONDS", "30"))
 # Once a call's prompt reaches this % of the model's context window, the live
 # status nudges the user to start a fresh session/thread (long contexts get
-# slower, pricier and more error-prone). Set CTX_WARN_PCT=0 to disable.
-CTX_WARN_PCT = int(os.environ.get("CTX_WARN_PCT", "45"))
+# slower, pricier and more error-prone). Default 51 = the 🟠 band start, so the
+# 🟡 41–50 band is a silent heads-up and the nudge fires when it turns orange.
+# Independent of the icon bands (_CTX_ICON_BANDS). Set CTX_WARN_PCT=0 to disable.
+CTX_WARN_PCT = int(os.environ.get("CTX_WARN_PCT", "51"))
 # When a thread's context is at/above CTX_WARN_PCT, append a one-off note to the
 # next turn's prompt so the agent reminds the user (in its own voice) to wrap up
 # and continue in a fresh session. Off => only the silent context-fill indicator.
@@ -78,15 +80,19 @@ _CTX_NUDGE_NOTE = (
 )
 
 
+# Context-fill indicator bands: (lower-bound %, icon), highest first. Cosmetic and
+# independent of CTX_WARN_PCT (the nudge threshold) — edit here to retune.
+#   🟢 0–40 · 🟡 41–50 · 🟠 51–60 · 🔴 61–80 · 🚨 81+
+_CTX_ICON_BANDS: tuple[tuple[int, str], ...] = (
+    (81, "🚨"), (61, "🔴"), (51, "🟠"), (41, "🟡"), (0, "🟢"),
+)
+
+
 def _ctx_icon(pct: int) -> str:
-    """Context-fill indicator, keyed to CTX_WARN_PCT: 🟢 healthy → 🟡 approaching
-    → 🔴 at/over the nudge line → 🚨 critical (>=80%)."""
-    if pct >= 80:
-        return "🚨"
-    if CTX_WARN_PCT > 0 and pct >= CTX_WARN_PCT:
-        return "🔴"
-    if CTX_WARN_PCT > 0 and pct >= CTX_WARN_PCT * 0.6:
-        return "🟡"
+    """Return the context-fill indicator for *pct* (see _CTX_ICON_BANDS)."""
+    for lo, icon in _CTX_ICON_BANDS:
+        if pct >= lo:
+            return icon
     return "🟢"
 
 # A progress callback receives an immutable snapshot of run progress and pushes
