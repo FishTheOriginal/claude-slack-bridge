@@ -636,12 +636,17 @@ class _ProgressTracker:
         if etype == "assistant":
             self._turns += 1
             message = event.get("message") or {}
-            usage = message.get("usage")
-            if isinstance(usage, dict):
-                self._add_usage(usage)
+            # "<synthetic>" assistant messages (CLI-injected, e.g. resume/compact
+            # notices) report a near-zero prompt size. Folding their usage in would
+            # clobber ctx_last to ~0% and make the live % jump up and down — so
+            # skip them for both ctx and token totals.
             model = message.get("model")
-            if model and model != "<synthetic>":  # real id, e.g. claude-opus-4-8
+            synthetic = model == "<synthetic>"
+            if model and not synthetic:  # real id, e.g. claude-opus-4-8
                 self._model = model
+            usage = message.get("usage")
+            if isinstance(usage, dict) and not synthetic:
+                self._add_usage(usage)
             for block in message.get("content", []) or []:
                 if isinstance(block, dict):
                     self._ingest_assistant_block(block)
