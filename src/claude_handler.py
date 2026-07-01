@@ -478,6 +478,15 @@ _SUBAGENTS_MAX = 10
 # Max error lines listed in the live status' error block before collapsing.
 _ERRORS_MAX = 5
 
+# A material shrink in the live prompt size between consecutive real calls that we
+# did NOT see a compact_boundary for = microcompaction: the CLI silently evicts
+# stale tool outputs (file reads, shell output) to disk and emits no event, so the
+# only signal is the drop. Counted as a "trim", shown apart from true compaction.
+# The prompt is otherwise monotonic within a session (history only grows), so a
+# drop past both thresholds is unambiguous; the floor just ignores tiny jitter.
+_CTX_TRIM_RATIO = 0.9      # new prompt < 90% of the previous one, AND
+_CTX_TRIM_FLOOR = 5_000    # at least this many tokens smaller
+
 # Human meanings for the exit codes that otherwise read as cryptic numbers. Shell
 # convention: 128+N means "killed by signal N", so anything in 129..192 without a
 # specific entry is rendered as that. Everything else keeps the bare number.
@@ -687,6 +696,8 @@ class _ProgressTracker:
         self._skills: list[str] = []         # skill names invoked (ordered, unique)
         self._mcp: set[str] = set()          # MCP server names used (mcp__<server>__*)
         self._compactions = 0                # times context was auto-compacted
+        self._trims = 0                      # times context was microcompacted (drop, no event)
+        self._expect_ctx_drop = False        # a compaction fired; its drop isn't a trim
         self._errors = 0                     # tool_result blocks flagged is_error
         self._error_lines: list[str] = []   # enriched first line of each error result
         self._tool_labels: dict[str, str] = {}  # tool_use_id -> "what ran" (for error context)
@@ -773,6 +784,7 @@ class _ProgressTracker:
                 self._model = event["model"]
             if event.get("subtype") == "compact_boundary":  # CLI auto-compaction marker
                 self._compactions += 1
+                self._expect_ctx_drop = True   # the ensuing prompt drop is this compaction, not a trim
                 self._dirty = True
         elif etype == "result":
             nt = event.get("num_turns")
@@ -789,11 +801,20 @@ class _ProgressTracker:
         self._tok_cache_r += u.get("cache_read_input_tokens") or 0
         self._tok_cache_c += u.get("cache_creation_input_tokens") or 0
         # Full prompt size of THIS call = fresh input + cached (read + created).
-        self._ctx_last = (
+        new_ctx = (
             (u.get("input_tokens") or 0)
             + (u.get("cache_read_input_tokens") or 0)
             + (u.get("cache_creation_input_tokens") or 0)
         )
+        # A material drop = context was reclaimed. If a compaction fired we already
+        # counted it (and armed _expect_ctx_drop); otherwise it's a silent microcompaction.
+        if (self._ctx_last and new_ctx < self._ctx_last * _CTX_TRIM_RATIO
+                and (self._ctx_last - new_ctx) >= _CTX_TRIM_FLOOR):
+            if self._expect_ctx_drop:
+                self._expect_ctx_drop = False   # this drop belongs to the counted compaction
+            else:
+                self._trims += 1
+        self._ctx_last = new_ctx
         self._dirty = True
 
     def _ingest_assistant_block(self, block: dict) -> None:
@@ -809,6 +830,7 @@ class _ProgressTracker:
                 self._push("🤔 Thinking…")
         elif btype == "compaction":  # API compaction content block
             self._compactions += 1
+            self._expect_ctx_drop = True   # its prompt drop is this compaction, not a trim
             self._dirty = True
 
     def _ingest_tool(self, block: dict) -> None:
@@ -1050,9 +1072,12 @@ class _ProgressTracker:
             line_a.append(f"🤖 {self._subagents} subagent{'s' if self._subagents != 1 else ''}")
         if self._compactions:
             line_a.append(f"🗜️ compacted {self._compactions}×")
+        if self._trims:  # microcompaction (silent tool-output eviction), inferred from ctx drop
+            line_a.append(f"♻️ trimmed {self._trims}×")
         if self._errors:  # count only here; the text lives in the live error block
             line_a.append(f"{self._errors} error{'s' if self._errors != 1 else ''}")
-        line_a.append(elapsed)
+        # elapsed lives on the resource line (with turns/model) so the activity line
+        # doesn't outgrow it once files/compacted/trimmed/errors pile on.
 
         line_b: list[str] = []
         if self._tok_out or self._tok_in:
@@ -1066,6 +1091,7 @@ class _ProgressTracker:
             line_b.append(ctx_str)
         if self._turns:
             line_b.append(f"{self._turns} turn{'s' if self._turns != 1 else ''}")
+        line_b.append(elapsed)
         if self._model:
             line_b.append(_short_model(self._model))
 

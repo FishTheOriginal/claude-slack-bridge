@@ -213,6 +213,41 @@ def test_tracker_synthetic_usage_does_not_clobber_ctx():
     assert "(50%)" in meta and "(0%)" not in meta                     # unchanged by synthetic
 
 
+def _usage_call(ctx):  # a real assistant turn whose prompt is exactly *ctx* tokens
+    return {"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
+        "input_tokens": 1000, "output_tokens": 10,
+        "cache_read_input_tokens": ctx - 1000}, "content": []}}
+
+
+def test_tracker_microcompaction_trim_inferred_from_ctx_drop():
+    # No compact_boundary event, but the live prompt shrinks a lot between real
+    # calls -> microcompaction (silent tool-output eviction). Show a "trimmed" tag.
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_usage_call(200_000))
+    t.ingest(_usage_call(80_000))          # 120k drop
+    meta = t.snapshot(now=1.0).meta
+    assert "♻️ trimmed 1×" in meta
+    assert "compacted" not in meta         # not a summary compaction
+
+
+def test_tracker_context_growth_is_not_a_trim():
+    t = _ProgressTracker(start=0.0)
+    for ctx in (50_000, 120_000, 121_000):  # monotonic growth
+        t.ingest(_usage_call(ctx))
+    assert "trimmed" not in t.snapshot(now=1.0).meta
+
+
+def test_tracker_compaction_drop_not_double_counted_as_trim():
+    # A real compact_boundary fires, THEN the next prompt drops. That drop belongs
+    # to the compaction already counted — it must NOT also register as a trim.
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_usage_call(200_000))
+    t.ingest({"type": "system", "subtype": "compact_boundary"})
+    t.ingest(_usage_call(50_000))
+    meta = t.snapshot(now=1.0).meta
+    assert "🗜️ compacted 1×" in meta and "trimmed" not in meta
+
+
 def test_tracker_model_from_assistant_skips_synthetic():
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "<synthetic>", "content": []}})
