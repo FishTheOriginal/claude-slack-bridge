@@ -665,8 +665,12 @@ class _ProgressTracker:
     Everything is derived from the events the CLI already emits — no LLM calls.
     """
 
-    def __init__(self, start: float) -> None:
+    def __init__(self, start: float, prior_cost: float = 0.0) -> None:
         self._start = start
+        # Unrounded USD already spent on EARLIER messages in this thread, so the
+        # meta can show both this message's cost and the running thread total. Kept
+        # as a float and summed before rounding — never add already-rounded dollars.
+        self._prior_cost = prior_cost
         self._cap = PROGRESS_ACTIONS if PROGRESS_ACTIONS > 0 else 99
         # Rolling action history (oldest→newest), retained a bit beyond the cap.
         self._actions: deque[str] = deque(maxlen=max(200, self._cap + 1))
@@ -1003,16 +1007,26 @@ class _ProgressTracker:
             lines.append(f"• {line}")
         return "\n".join(lines)
 
+    def run_cost(self) -> "float | None":
+        """Unrounded USD for THIS message's tokens (None when the price is unknown)."""
+        return _estimate_cost(
+            self._model, self._tok_in, self._tok_out, self._tok_cache_r, self._tok_cache_c
+        )
+
     def _tokens_str(self) -> str:
         s = (
             f"🪙 ↑{_fmt_tokens(self._tok_in)} ↓{_fmt_tokens(self._tok_out)}"
             f" ⚡{_fmt_tokens(self._tok_cache_r)}"
         )
-        cost = _estimate_cost(
-            self._model, self._tok_in, self._tok_out, self._tok_cache_r, self._tok_cache_c
-        )
+        cost = self.run_cost()
         if cost is not None:
-            s += f" ({_fmt_cost(cost)})"   # 🪙 ↑12k ↓4.2k ⚡368k ($22)
+            # Sum the unrounded floats, then round ONCE for each figure — adding
+            # already-rounded per-message dollars would drift the thread total.
+            if self._prior_cost > 0:
+                total = self._prior_cost + cost
+                s += f" ({_fmt_cost(cost)} msg · {_fmt_cost(total)} total)"
+            else:                                # first message: msg == total
+                s += f" ({_fmt_cost(cost)})"   # 🪙 ↑12k ↓4.2k ⚡368k ($22)
         return s
 
     def _ctx_pct(self) -> "int | None":
@@ -1511,7 +1525,12 @@ class ClaudeHandler:
 
             final_result: str | None = None
             loop = asyncio.get_running_loop()
-            tracker = _ProgressTracker(loop.time())
+            # Prior thread spend (unrounded) so the meta can show msg + thread total.
+            prior_cost = 0.0
+            if thread_ts is not None:
+                rec = session_store.load(self._store_path).get(thread_ts) or {}
+                prior_cost = rec.get("cum_cost") or 0.0
+            tracker = _ProgressTracker(loop.time(), prior_cost=prior_cost)
             last_event = loop.time()
             flushed_once = False
             idle_killed = False
@@ -1636,10 +1655,14 @@ class ClaudeHandler:
             _mark_finished()
             if thread_ts is not None:
                 pct = tracker._ctx_pct()  # remember for next turn's nudge decision
+                fields: dict[str, Any] = {}
                 if pct is not None:
-                    session_store.upsert(
-                        thread_ts, ctx_pct=pct, path=self._store_path
-                    )
+                    fields["ctx_pct"] = pct
+                run_cost = tracker.run_cost()
+                if run_cost is not None:  # grow the unrounded thread total by this run
+                    fields["cum_cost"] = prior_cost + run_cost
+                if fields:
+                    session_store.upsert(thread_ts, path=self._store_path, **fields)
             return final_result
         finally:
             if thread_ts is not None:
