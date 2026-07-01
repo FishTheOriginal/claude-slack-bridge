@@ -396,11 +396,13 @@ def test_meta_ctx_readout_carries_health_icon():
 
 
 def test_tracker_ctx_warning_at_and_above_threshold():
-    # 55% >= default CTX_WARN_PCT (51) -> nudge fires; icon is 🟠 (51–60 band).
+    # 55% >= default CTX_WARN_PCT (51) -> nudge suffix on the ctx readout in the
+    # META (so it rides on the reply, which no longer shows the live actions view).
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
         "input_tokens": 550_000, "output_tokens": 1}, "content": []}})  # 550k/1M = 55%
-    assert t.snapshot(now=1.0).live.splitlines()[0].startswith("🟠 context 55%")
+    meta = t.snapshot(now=1.0).meta
+    assert "🟠 ctx 550k/1M (55%) — consider a new session" in meta
 
 
 def test_tracker_no_ctx_warning_below_threshold(monkeypatch):
@@ -408,7 +410,7 @@ def test_tracker_no_ctx_warning_below_threshold(monkeypatch):
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
         "input_tokens": 300_000, "output_tokens": 1}, "content": []}})  # 30%
-    assert "consider starting a new session" not in t.snapshot(now=1.0).live
+    assert "consider a new session" not in t.snapshot(now=1.0).meta
 
 
 def test_tracker_ctx_warning_disabled_when_zero(monkeypatch):
@@ -416,7 +418,7 @@ def test_tracker_ctx_warning_disabled_when_zero(monkeypatch):
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
         "input_tokens": 900_000, "output_tokens": 1}, "content": []}})  # 90%
-    assert "consider starting a new session" not in t.snapshot(now=1.0).live
+    assert "consider a new session" not in t.snapshot(now=1.0).meta
 
 
 def test_tracker_dirty_lifecycle():

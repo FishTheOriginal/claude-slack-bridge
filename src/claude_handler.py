@@ -975,9 +975,10 @@ class _ProgressTracker:
         pct = self._ctx_pct()
         if pct is not None:  # icon + used/window + % (window is per-model, so % stays sane)
             window = _model_context(self._model)
-            line_b.append(
-                f"{_ctx_icon(pct)} ctx {_fmt_tokens(self._ctx_last)}/{_fmt_tokens(window)} ({pct}%)"
-            )
+            ctx_str = f"{_ctx_icon(pct)} ctx {_fmt_tokens(self._ctx_last)}/{_fmt_tokens(window)} ({pct}%)"
+            if CTX_WARN_PCT > 0 and pct >= CTX_WARN_PCT:  # in the meta so it rides on the reply
+                ctx_str += " — consider a new session"
+            line_b.append(ctx_str)
         if self._turns:
             line_b.append(f"{self._turns} turn{'s' if self._turns != 1 else ''}")
         if self._model:
@@ -1022,9 +1023,8 @@ class _ProgressTracker:
             lines.append(f"… and {hidden} more")
         if not done and idle >= IDLE_HINT:       # surface a stuck/quiet run
             lines.insert(0, f"⏳ idle {_fmt_duration(idle)} — still on the current step")
-        pct = self._ctx_pct()
-        if CTX_WARN_PCT > 0 and pct is not None and pct >= CTX_WARN_PCT:
-            lines.insert(0, f"{_ctx_icon(pct)} context {pct}% — consider starting a new session/thread")
+        # The context nudge lives in the meta line (so it rides on the final reply,
+        # not only the live status that's removed on completion).
         live = "\n".join(lines) if lines else "🔄 Working…"
         return _Progress(
             live=live, meta=self._meta(elapsed), todos=self._todos_block(),
