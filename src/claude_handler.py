@@ -437,6 +437,10 @@ _MD_CODE_RE = re.compile(r"`([^`]+)`")
 _MD_BOLD_RE = re.compile(r"(\*\*|__)(.+?)\1")
 _MD_STRIKE_RE = re.compile(r"~~(.+?)~~")
 _MD_ITALIC_RE = re.compile(r"(?<!\w)([*_])(?!\s)(.+?)(?<!\s)\1(?!\w)")
+# Tool errors arrive wrapped like ``<tool_use_error>…</tool_use_error>``; the angle
+# brackets render as broken mrkdwn in Slack (they read as link syntax), so strip
+# XML-ish tags before display. Only tag-shaped ``<word>`` — a lone ``a < b`` survives.
+_TAG_RE = re.compile(r"</?[A-Za-z][\w-]*>")
 
 
 def _strip_inline_md(text: str) -> str:
@@ -692,10 +696,10 @@ class _ProgressTracker:
                 self._mark_subagent_done(block.get("tool_use_id") or "", error=is_err)
                 if is_err:
                     self._errors += 1
-                    raw = _tool_result_text(block).strip()
-                    if raw:
+                    cleaned = _TAG_RE.sub("", _tool_result_text(block)).strip()
+                    if cleaned:
                         self._last_error = redact_secrets(
-                            _clip(_strip_inline_md(raw.splitlines()[0]), 80)
+                            _clip(_strip_inline_md(cleaned.splitlines()[0]), 80)
                         )
                     self._dirty = True
         elif etype == "system":
