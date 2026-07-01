@@ -271,9 +271,22 @@ class TestRedactSecrets:
         "run with COUNT=100 and NAME=alice",
         "VERSION=1.2.3 build",
         "the monkey=12 sat on a wall",
+        # Long, structured-but-not-secret values must survive the entropy pass —
+        # the exact over-redaction the user flagged (RUN=/OUT= paths, versions).
+        "OUT=/home/node/proj/meridian-dashboard/.pdfbuild",
+        "RUN=build-2026-06-30-nightly-01 make",
+        "TAG=v1.2.3-rc4-linux-x86_64 release",
+        "DIR=meridian-dashboard-staging-env deploy",
     ])
     def test_leaves_benign_text_untouched(self, benign):
         assert redact_secrets(benign) == benign
+
+    def test_masks_unnamed_high_entropy_token_only_when_random(self):
+        # Entropy is the axis: a random blob is masked, a same-length readable
+        # value is not, without any name/format hint.
+        assert "[redacted]" in redact_secrets("X=Zk9pQ2mVr7Ht4Lx8Nw3Bc6Df1Gy5Js0")
+        assert redact_secrets("PATH=usr-local-bin-node-modules-cache") == \
+            "PATH=usr-local-bin-node-modules-cache"
 
     def test_empty_string_is_safe(self):
         assert redact_secrets("") == ""

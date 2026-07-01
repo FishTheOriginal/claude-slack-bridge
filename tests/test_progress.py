@@ -142,7 +142,7 @@ def test_tracker_tracks_line_churn_and_errors():
         {"type": "tool_result", "is_error": True, "content": "boom"}]}})
     snap = t.snapshot(now=1.0)
     assert "+2/−3" in snap.files         # churn shown in the files section
-    assert "⚠️ 1 error" in snap.meta      # COUNT only in the dimmed block
+    assert "1 error" in snap.meta         # COUNT only in the dimmed block
     assert "boom" not in snap.meta        # error text stays out of the dimmed block
     assert "boom" in snap.errors          # text lives in the live error block
     assert "+2/−3" in snap.summary       # also surfaced in the final summary
@@ -157,7 +157,7 @@ def test_tracker_error_block_strips_tool_use_error_tags():
         "is_error": True,
         "content": "<tool_use_error>File has not been read yet. Read it first.</tool_use_error>"}]}})
     snap = t.snapshot(now=1.0)
-    assert "⚠️ 1 error" in snap.meta and "File has not been read" not in snap.meta
+    assert "1 error" in snap.meta and "File has not been read" not in snap.meta
     assert "File has not been read yet. Read it first." in snap.errors
     assert "tool_use_error" not in snap.errors and "<" not in snap.errors
 
@@ -572,8 +572,8 @@ def test_reporter_remembers_last_meta_for_reply():
 def test_errors_block_is_live_only_not_in_reply_footer():
     prog = _Progress(
         live="🔄 working", summary="s", done=True,
-        meta="3 tools · ⚠️ 1 error · 5s",              # dimmed: count only
-        errors="⚠️ *1 error*\n• boom",                 # detail block (live only)
+        meta="3 tools · 1 error · 5s",                 # dimmed: count only
+        errors="*1 error*\n• boom",                    # detail block (live only)
         files="📝 *1 file changed*\n• `x.py`",
     )
     reporter = _ProgressReporter(_FakeClient(), channel="C1", thread_ts="T1")
@@ -584,7 +584,7 @@ def test_errors_block_is_live_only_not_in_reply_footer():
     footer = _reply_footer_blocks(reporter)
     assert not any(b["type"] == "section" and "• boom" in b["text"]["text"] for b in footer)
     assert any("file changed" in b["text"]["text"] for b in footer if b["type"] == "section")
-    assert "⚠️ 1 error" in footer[-1]["elements"][0]["text"]  # count rides on the meta
+    assert "1 error" in footer[-1]["elements"][0]["text"]  # count rides on the meta
 
 
 def test_reporter_renders_subagents_as_its_own_section():
