@@ -95,6 +95,15 @@ def _ctx_icon(pct: int) -> str:
             return icon
     return "🟢"
 
+
+def _ctx_band(pct: int) -> int:
+    """Severity band index (0 green … 4 critical), derived from _CTX_ICON_BANDS.
+
+    Used to re-fire the agent nudge only when context crosses into a *worse* band
+    (🟠→🔴→🚨), not on every reply.
+    """
+    return sum(1 for lo, _ in _CTX_ICON_BANDS if lo > 0 and pct >= lo)
+
 # A progress callback receives an immutable snapshot of run progress and pushes
 # it to Slack (create/edit a status message). Owned by the daemon; the handler
 # only decides *when* to call it (throttled aggregation + a final summary).
@@ -1096,20 +1105,25 @@ class ClaudeHandler:
     # ------------------------------------------------------------------
 
     def _maybe_ctx_nudge(self, thread_ts: str | None, prompt: str) -> str:
-        """Append the one-off context note when this thread is at/above the limit.
+        """Append the context note so the agent weaves a wrap-up/new-session
+        recommendation into its own reply.
 
         Reads the thread's last-known ``ctx_pct`` (persisted at the end of each
-        run); when it's >= CTX_WARN_PCT and the thread hasn't been nudged yet, the
-        note is appended and ``ctx_nudged`` is set so it fires at most once.
+        run). Fires when it's >= CTX_WARN_PCT and context has crossed into a
+        *worse* severity band than the last nudge (🟠→🔴→🚨) — so it recurs as the
+        thread grows, but never on every reply. ``ctx_nudged`` stores that band.
         """
         if not (CTX_NUDGE_AGENT and CTX_WARN_PCT > 0 and thread_ts):
             return prompt
         rec = session_store.load(self._store_path).get(thread_ts) or {}
         pct = rec.get("ctx_pct")
-        if not isinstance(pct, int) or pct < CTX_WARN_PCT or rec.get("ctx_nudged"):
+        if not isinstance(pct, int) or pct < CTX_WARN_PCT:
             return prompt
-        session_store.upsert(thread_ts, ctx_nudged=True, path=self._store_path)
-        logger.info("ctx nudge appended for thread %s at %d%%", thread_ts, pct)
+        band = _ctx_band(pct)
+        if band <= int(rec.get("ctx_nudged") or 0):  # already nudged at this band or worse
+            return prompt
+        session_store.upsert(thread_ts, ctx_nudged=band, path=self._store_path)
+        logger.info("ctx nudge appended for thread %s at %d%% (band %d)", thread_ts, pct, band)
         return prompt + _CTX_NUDGE_NOTE.format(pct=pct)
 
     async def handle_message(

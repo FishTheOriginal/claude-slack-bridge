@@ -66,7 +66,7 @@ class TestUpsert:
         assert data["T1"] == {
             "session_id": "s1", "cwd": "/c",
             "plugin_dir": None, "in_flight": False, "pid": None, "channel": None,
-            "ctx_pct": None, "ctx_nudged": False,
+            "ctx_pct": None, "ctx_nudged": 0,
         }
 
     def test_merges_only_provided_fields(self, tmp_path):
@@ -108,10 +108,10 @@ def test_upsert_ctx_fields_and_defaults(tmp_path):
     path = _p(tmp_path)
     session_store.upsert("T", ctx_pct=55, path=path)
     rec = session_store.load(path)["T"]
-    assert rec["ctx_pct"] == 55 and rec["ctx_nudged"] is False
-    session_store.upsert("T", ctx_nudged=True, path=path)
-    assert session_store.load(path)["T"]["ctx_nudged"] is True
+    assert rec["ctx_pct"] == 55 and rec["ctx_nudged"] == 0
+    session_store.upsert("T", ctx_nudged=2, path=path)  # band index
+    assert session_store.load(path)["T"]["ctx_nudged"] == 2
     # omitting them leaves both untouched
     session_store.upsert("T", in_flight=True, path=path)
     rec = session_store.load(path)["T"]
-    assert rec["ctx_pct"] == 55 and rec["ctx_nudged"] is True
+    assert rec["ctx_pct"] == 55 and rec["ctx_nudged"] == 2
