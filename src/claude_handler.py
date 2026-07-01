@@ -525,6 +525,19 @@ class ClaudeHandler:
                 start_new_session=True,
             )
         except FileNotFoundError:
+            # create_subprocess_exec raises FileNotFoundError for two unrelated
+            # causes: the claude binary is not on PATH, or `cwd` (the project
+            # dir from projects.json) does not exist. Don't blame the CLI for a
+            # bad project path — that misdirects debugging (e.g. after a
+            # projects.json edit + reload that points a channel at a missing
+            # dir, or a live thread still on its old cached path).
+            if cwd is not None and not os.path.isdir(cwd):
+                logger.error("Project directory does not exist: %s", cwd)
+                return (
+                    f"Sorry, the project directory doesn't exist: `{cwd}`. "
+                    "Fix the path in projects.json (a live thread keeps its "
+                    "original directory — start a new thread after reloading)."
+                )
             logger.error("claude CLI not found — is it installed and in PATH?")
             return "Sorry, the Claude CLI is not available."
 
