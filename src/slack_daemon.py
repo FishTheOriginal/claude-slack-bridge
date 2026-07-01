@@ -54,16 +54,6 @@ _TERMINAL_ERRORS: frozenset[str] = _RUN_FAILURE_SENTINELS | {
 }
 
 
-def _reporter_meta(reporter: "Any | None") -> str:
-    """The run's final meta line from its reporter (empty when no reporter).
-
-    The reporter is the run's meta authority: _run_claude always hands it a
-    terminal done snapshot (even for fast runs that never posted a status), so
-    last_meta is set by the time the reply is delivered.
-    """
-    return reporter.last_meta if reporter is not None else ""
-
-
 def _meta_context_block(meta: str) -> "dict | None":
     """The muted (small, grey) context block for the meta/stats line.
 
@@ -74,6 +64,28 @@ def _meta_context_block(meta: str) -> "dict | None":
     if not meta:
         return None
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": meta}]}
+
+
+def _reply_footer_blocks(reporter: "Any | None") -> list[dict]:
+    """Blocks appended under the final reply so it carries the run's summary once
+    the live status is removed: the changed-files list, then the dimmed meta line
+    (total actions + per-tool, 🤖 subagents, 🧩 skills, tokens, ctx, model).
+
+    The reporter is the run's summary authority — _run_claude always hands it a
+    terminal done snapshot, so last_progress is set by reply time. Empty list when
+    there's no run data (short/trivial run, or LIVE_PROGRESS off).
+    """
+    p = getattr(reporter, "last_progress", None) if reporter is not None else None
+    if p is None:
+        return []
+    blocks: list[dict] = []
+    files = getattr(p, "files", "")
+    if files:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": files}})
+    meta = _meta_context_block(getattr(p, "meta", ""))
+    if meta:
+        blocks.append(meta)
+    return blocks
 
 
 class _ProgressReporter:
@@ -103,6 +115,7 @@ class _ProgressReporter:
         self._status_ts: str | None = None
         self.posted_ts: str | None = None  # set on first post; kept after delete
         self.last_meta: str = ""           # latest meta line, reused under the reply
+        self.last_progress: Any = None     # latest snapshot, for the reply footer
 
     @property
     def present(self) -> bool:
@@ -132,8 +145,9 @@ class _ProgressReporter:
         return blocks
 
     async def __call__(self, progress: Any) -> None:
-        # Remember the latest meta so the daemon can reuse the SAME line under the
-        # final reply (see _post_response). Non-empty snapshots only.
+        # Remember the latest snapshot so the daemon can rebuild the run's summary
+        # (meta + changed files) under the final reply (see _reply_footer_blocks).
+        self.last_progress = progress
         if getattr(progress, "meta", ""):
             self.last_meta = progress.meta
         # Fast run: it finished before any live status was posted, so we keep its
@@ -375,11 +389,13 @@ class SlackDaemon:
                 if reporter:
                     await reporter.delete()
             else:
-                if reporter and response in _TERMINAL_ERRORS:
-                    await reporter.delete()
+                footer = [] if response in _TERMINAL_ERRORS else _reply_footer_blocks(reporter)
                 await self._deliver_response(
-                    channel, message_ts, response, meta=_reporter_meta(reporter),
+                    channel, message_ts, response, footer_blocks=footer,
                 )
+                # The reply now carries the run summary, so drop the live status.
+                if reporter:
+                    await reporter.delete()
         except Exception as exc:
             logger.error("Error handling top-level message %s: %s", message_ts, exc)
             if reporter:
@@ -414,11 +430,13 @@ class SlackDaemon:
                 if reporter:
                     await reporter.delete()
             else:
-                if reporter and response in _TERMINAL_ERRORS:
-                    await reporter.delete()
+                footer = [] if response in _TERMINAL_ERRORS else _reply_footer_blocks(reporter)
                 await self._deliver_response(
-                    channel, thread_ts, response, meta=_reporter_meta(reporter),
+                    channel, thread_ts, response, footer_blocks=footer,
                 )
+                # The reply now carries the run summary, so drop the live status.
+                if reporter:
+                    await reporter.delete()
         except Exception as exc:
             logger.error("Error in thread continuation %s: %s", thread_ts, exc)
             if reporter:
@@ -433,15 +451,15 @@ class SlackDaemon:
             self._active_threads.discard(thread_ts)
 
     async def _deliver_response(
-        self, channel: str, thread_ts: str, response: str, meta: str = "",
+        self, channel: str, thread_ts: str, response: str,
+        footer_blocks: "list[dict] | None" = None,
     ) -> None:
         """Upload any ``@@attach`` files from *response*, then post the rest.
 
         Marker lines are parsed out, existing paths are ``files_upload_v2``'d into
         the thread, and the cleaned text is posted via ``_post_response``. When no
-        text remains after stripping, no text message is posted. *meta* is the
-        run's stats line, appended below the last reply message (same dimmed block
-        as the live status).
+        text remains after stripping, no text message is posted. *footer_blocks* is
+        the run summary (changed files + meta) appended below the last reply chunk.
         """
         text, paths = attachments.parse_attach_markers(response)
         if paths:
@@ -449,7 +467,7 @@ class SlackDaemon:
                 self._app.client, channel=channel, thread_ts=thread_ts, paths=paths
             )
         if text:
-            await self._post_response(channel, thread_ts, text, meta=meta)
+            await self._post_response(channel, thread_ts, text, footer_blocks=footer_blocks)
 
     async def _add_stop_reaction(self, channel: str, trigger_ts: str) -> None:
         """Add the 🛑 reaction marking a run as stoppable. Best-effort."""
@@ -470,19 +488,19 @@ class SlackDaemon:
             logger.warning("Failed to remove stop reaction on %s: %s", trigger_ts, exc)
 
     async def _post_response(
-        self, channel: str, thread_ts: str, text: str, meta: str = "",
+        self, channel: str, thread_ts: str, text: str,
+        footer_blocks: "list[dict] | None" = None,
     ) -> None:
         """Post a response to Slack, rendering Markdown via a markdown block.
 
         Long replies are split under Slack's per-message markdown limit; each
-        piece is posted in the same thread. *meta* (when present) is appended as a
-        dimmed context block under the LAST piece — the same block the live status
-        uses, via _meta_context_block.
+        piece is posted in the same thread. *footer_blocks* (when present) — the
+        run summary (changed files + dimmed meta) — is appended under the LAST
+        piece, so the whole recap rides on the final reply message.
         """
         payloads = build_markdown_payloads(text)
-        meta_block = _meta_context_block(meta)
-        if meta_block and payloads:
-            payloads[-1].setdefault("blocks", []).append(meta_block)
+        if footer_blocks and payloads:
+            payloads[-1].setdefault("blocks", []).extend(footer_blocks)
         for payload in payloads:
             try:
                 await self._app.client.chat_postMessage(
