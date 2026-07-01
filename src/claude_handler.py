@@ -460,6 +460,8 @@ _ACTIONS_CHARS = 2500
 _TODOS_MAX = 15
 # Max subagents listed in the live status before collapsing the tail.
 _SUBAGENTS_MAX = 10
+# Max error lines listed in the live status' error block before collapsing.
+_ERRORS_MAX = 5
 # Status icon per subagent state (running / finished / finished-with-error).
 _SUBAGENT_ICON = {"running": "🔄", "done": "✅", "error": "⚠️"}
 # Max per-file lines in the changed-files section (Slack "Show more" collapses it).
@@ -592,6 +594,7 @@ class _Progress(NamedTuple):
     meta: str = ""
     todos: str = ""  # checklist block (statuses), shown as its own section
     subagents: str = ""  # subagent list (purpose + status), shown as its own section
+    errors: str = ""     # error detail block — live status only, not the reply
     files: str = ""  # changed-files block, shown as its own (collapsible) section
 
 
@@ -623,7 +626,7 @@ class _ProgressTracker:
         self._mcp: set[str] = set()          # MCP server names used (mcp__<server>__*)
         self._compactions = 0                # times context was auto-compacted
         self._errors = 0                     # tool_result blocks flagged is_error
-        self._last_error = ""                # first line of the latest error result
+        self._error_lines: list[str] = []   # cleaned first line of each error result
         self._tool_counts: dict[str, int] = {}  # per-tool-name use counts
         self._subagents = 0                  # Task tool launches (count)
         # Per-subagent runs: {id, type, desc, status} in launch order. Status
@@ -698,9 +701,9 @@ class _ProgressTracker:
                     self._errors += 1
                     cleaned = _TAG_RE.sub("", _tool_result_text(block)).strip()
                     if cleaned:
-                        self._last_error = redact_secrets(
-                            _clip(_strip_inline_md(cleaned.splitlines()[0]), 80)
-                        )
+                        self._error_lines.append(redact_secrets(
+                            _clip(_strip_inline_md(cleaned.splitlines()[0]), 120)
+                        ))
                     self._dirty = True
         elif etype == "system":
             if event.get("model"):
@@ -920,6 +923,19 @@ class _ProgressTracker:
             lines.append(f"…+{n - _SUBAGENTS_MAX} more")
         return "\n".join(lines)
 
+    def _errors_block(self) -> str:
+        """Errors with their text — the live status only (empty when none).
+
+        The dimmed meta shows just the count (⚠️ N errors); the detail lives here
+        so it doesn't ride on the final reply.
+        """
+        if not self._errors:
+            return ""
+        lines = [f"⚠️ *{self._errors} error{'s' if self._errors != 1 else ''}*"]
+        for line in self._error_lines[-_ERRORS_MAX:]:
+            lines.append(f"• {line}")
+        return "\n".join(lines)
+
     def _tokens_str(self) -> str:
         s = (
             f"🪙 ↑{_fmt_tokens(self._tok_in)} ↓{_fmt_tokens(self._tok_out)}"
@@ -949,11 +965,8 @@ class _ProgressTracker:
             line_a.append(f"🤖 {self._subagents} subagent{'s' if self._subagents != 1 else ''}")
         if self._compactions:
             line_a.append(f"🗜️ compacted {self._compactions}×")
-        if self._errors:
-            err = f"⚠️ {self._errors} error{'s' if self._errors != 1 else ''}"
-            if self._last_error:
-                err += f": {self._last_error}"
-            line_a.append(err)
+        if self._errors:  # count only here; the text lives in the live error block
+            line_a.append(f"⚠️ {self._errors} error{'s' if self._errors != 1 else ''}")
         line_a.append(elapsed)
 
         line_b: list[str] = []
@@ -1015,7 +1028,7 @@ class _ProgressTracker:
         live = "\n".join(lines) if lines else "🔄 Working…"
         return _Progress(
             live=live, meta=self._meta(elapsed), todos=self._todos_block(),
-            subagents=self._subagents_block(),
+            subagents=self._subagents_block(), errors=self._errors_block(),
             files=self._files_block(), summary=self._render_summary(elapsed), done=done,
         )
 
