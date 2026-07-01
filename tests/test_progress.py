@@ -146,6 +146,18 @@ def test_tracker_tracks_line_churn_and_errors():
     assert "+2/−3" in snap.summary       # also surfaced in the final summary
 
 
+def test_tracker_error_strips_tool_use_error_tags():
+    # tool_result errors arrive wrapped in <tool_use_error>…</tool_use_error>; the
+    # angle brackets render as broken mrkdwn, so they must be stripped for display.
+    t = _ProgressTracker(start=0.0)
+    t.ingest({"type": "user", "message": {"content": [{"type": "tool_result",
+        "is_error": True,
+        "content": "<tool_use_error>File has not been read yet. Read it first.</tool_use_error>"}]}})
+    meta = t.snapshot(now=1.0).meta
+    assert "⚠️ 1 error: File has not been read yet. Read it first." in meta
+    assert "tool_use_error" not in meta and "<" not in meta
+
+
 def test_tracker_tokens_turns_model_and_ctx():
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "system", "subtype": "init", "model": "claude-opus-4-8"})
