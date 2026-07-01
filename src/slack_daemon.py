@@ -123,11 +123,12 @@ class _ProgressReporter:
         return self._status_ts is not None
 
     def _live_blocks(self, progress: Any) -> list[dict]:
-        """Order: todos, subagents, errors, recent actions, changed files, resources.
+        """Order: todos, subagents, recent actions, changed files, errors, resources.
 
-        Full sections (a long one gets Slack's own "Show more" collapse); resources
-        are a grey context block. The error DETAIL block is live-only — the reply
-        footer keeps just the count (in the dimmed meta).
+        Every block is a full mrkdwn section (a long one gets Slack's own "Show
+        more" collapse); resources are a grey context block. The error DETAIL block
+        sits last, just above the meta, so it tucks under the primary actions/files;
+        it is live-only — the reply footer keeps just the count (in the dimmed meta).
         """
         def section(text: str) -> dict:
             return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
@@ -137,11 +138,11 @@ class _ProgressReporter:
             blocks.append(section(progress.todos))
         if getattr(progress, "subagents", ""):
             blocks.append(section(progress.subagents))
-        if getattr(progress, "errors", ""):
-            blocks.append(section(progress.errors))
         blocks.append(section(progress.live))             # recent actions
         if getattr(progress, "files", ""):
             blocks.append(section(progress.files))
+        if getattr(progress, "errors", ""):            # last detail before the meta
+            blocks.append(section(progress.errors))
         meta_block = _meta_context_block(progress.meta)
         if meta_block:
             blocks.append(meta_block)                      # grey, small, but visible
