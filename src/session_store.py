@@ -44,8 +44,8 @@ def _default_record() -> dict[str, Any]:
         "in_flight": False,
         "pid": None,
         "channel": None,
-        "ctx_pct": None,     # last run's context % of the model window
-        "ctx_nudged": False,  # already nudged the user to start a fresh session
+        "ctx_pct": None,   # last run's context % of the model window
+        "ctx_nudged": 0,   # highest severity band the agent has been nudged at
     }
 
 
@@ -96,7 +96,7 @@ def upsert(
     in_flight: bool | None = None,
     pid: Any = _UNSET,
     ctx_pct: Any = _UNSET,
-    ctx_nudged: bool | None = None,
+    ctx_nudged: "int | None" = None,
     path: Path | None = None,
 ) -> dict[str, dict]:
     """Merge the provided fields into ``thread_ts``'s record and persist.
