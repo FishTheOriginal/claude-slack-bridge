@@ -46,6 +46,7 @@ def _default_record() -> dict[str, Any]:
         "channel": None,
         "ctx_pct": None,   # last run's context % of the model window
         "ctx_nudged": 0,   # highest severity band the agent has been nudged at
+        "cum_cost": 0.0,   # unrounded USD spent across all messages in the thread
     }
 
 
@@ -97,6 +98,7 @@ def upsert(
     pid: Any = _UNSET,
     ctx_pct: Any = _UNSET,
     ctx_nudged: "int | None" = None,
+    cum_cost: "float | None" = None,
     path: Path | None = None,
 ) -> dict[str, dict]:
     """Merge the provided fields into ``thread_ts``'s record and persist.
@@ -126,6 +128,8 @@ def upsert(
         record["ctx_pct"] = ctx_pct
     if ctx_nudged is not None:
         record["ctx_nudged"] = ctx_nudged
+    if cum_cost is not None:
+        record["cum_cost"] = cum_cost
     data[thread_ts] = record
     save(data, path)
     return data

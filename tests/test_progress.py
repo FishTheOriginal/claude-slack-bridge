@@ -265,6 +265,36 @@ def test_tracker_cost_estimate_format():
     assert "($0.35)" in small.snapshot(now=1.0).meta
 
 
+_ONE_RUN = {"input_tokens": 1000, "output_tokens": 100, "cache_read_input_tokens": 6_700_000}
+
+
+def _cost_run(prior=0.0):
+    t = _ProgressTracker(start=0.0, prior_cost=prior)
+    t.ingest({"type": "assistant", "message": {
+        "model": "claude-opus-4-8", "usage": dict(_ONE_RUN), "content": []}})
+    return t
+
+
+def test_tracker_cost_shows_msg_and_thread_total():
+    # First message in a thread: no prior spend -> a single figure, no "total".
+    m = _cost_run().snapshot(now=1.0).meta
+    assert "($3.4)" in m and "total" not in m
+    # A later message surfaces both this message's cost and the running thread total.
+    m2 = _cost_run(prior=6.0).snapshot(now=1.0).meta
+    assert "$3.4 msg" in m2 and "$9.4 total" in m2   # 6.0 + 3.44… -> $9.4
+
+
+def test_tracker_thread_total_sums_unrounded_not_rounded_dollars():
+    # The rounding trap: two $3.44 runs added as ROUNDED dollars ($3.4 + $3.4)
+    # would read $6.8, but the true unrounded sum ($6.88) rounds to $6.9.
+    c = _cost_run().run_cost()
+    assert c is not None
+    meta = _cost_run(prior=c).snapshot(now=1.0).meta
+    assert f"{claude_handler._fmt_cost(c + c)} total" in meta        # summed, then rounded once
+    assert claude_handler._fmt_cost(3.44) == "$3.4"                  # demonstrates the trap:
+    assert claude_handler._fmt_cost(3.44 + 3.44) == "$6.9"          # $6.9, not $3.4+$3.4=$6.8
+
+
 def test_tracker_idle_hint_at_top_when_quiet():
     t = _ProgressTracker(start=0.0)
     t.ingest(_assistant(_tool("Bash", command="npm run build")))

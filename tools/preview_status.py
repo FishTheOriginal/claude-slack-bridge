@@ -133,7 +133,9 @@ def main():
     # ctx shows. Mirrors a real long run (↑ small, ↓ small, ⚡ big).
     per_call = {"input_tokens": 150, "output_tokens": 15,
                 "cache_read_input_tokens": 610000, "cache_creation_input_tokens": 0}
-    t = _ProgressTracker(start=0.0)
+    # prior_cost simulates earlier messages in the thread, so the meta shows both
+    # this message's cost and the running thread total ("$x msg · $y total").
+    t = _ProgressTracker(start=0.0, prior_cost=6.0)
     for ev in SCENARIO:
         if ev["type"] == "assistant" and "usage" not in ev["message"]:
             ev["message"]["usage"] = dict(per_call)

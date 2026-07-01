@@ -66,8 +66,14 @@ class TestUpsert:
         assert data["T1"] == {
             "session_id": "s1", "cwd": "/c",
             "plugin_dir": None, "in_flight": False, "pid": None, "channel": None,
-            "ctx_pct": None, "ctx_nudged": 0,
+            "ctx_pct": None, "ctx_nudged": 0, "cum_cost": 0.0,
         }
+
+    def test_cum_cost_accumulates_and_persists(self, tmp_path):
+        path = _p(tmp_path)
+        session_store.upsert("T1", cum_cost=3.44, path=path)
+        session_store.upsert("T1", cum_cost=3.44 + 2.10, path=path)  # caller sums unrounded
+        assert session_store.load(path)["T1"]["cum_cost"] == 5.54
 
     def test_merges_only_provided_fields(self, tmp_path):
         path = _p(tmp_path)
