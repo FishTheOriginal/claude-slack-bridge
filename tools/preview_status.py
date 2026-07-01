@@ -70,6 +70,13 @@ SCENARIO = [
     # A secret in the command line must be masked before it reaches Slack.
     _assistant(tool("Bash",
                     command="ssh node@host 'T=ogk2r42gpi01pe7vwd4ljgdmhow3ye69vjrfi91asy4n3uyj; for d in 2026-06-25 2026-06-26; do sync $d; done'")),
+    # A build command that exits non-zero: the error block should name WHAT ran
+    # and gloss the cryptic code (144 = killed by signal 16) — and the OUT=<path>
+    # must stay readable (a path is not a secret, entropy pass leaves it alone).
+    _assistant({"type": "tool_use", "name": "Bash", "id": "b7", "input": {
+        "command": "OUT=/home/node/proj/meridian-dashboard/.pdfbuild; mkdir -p $OUT; md2html build"}}),
+    {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "b7", "is_error": True, "content": "Exit code 144"}]}},
     _assistant(tool("Skill", skill="superpowers:brainstorming")),
     _assistant(tool("mcp__plugin_playwright_playwright__browser_navigate", url="http://localhost:3000")),
     _assistant(tool("mcp__claude_ai_GoDaddy__domains_suggest", query="example")),

@@ -477,6 +477,49 @@ _TODOS_MAX = 15
 _SUBAGENTS_MAX = 10
 # Max error lines listed in the live status' error block before collapsing.
 _ERRORS_MAX = 5
+
+# Human meanings for the exit codes that otherwise read as cryptic numbers. Shell
+# convention: 128+N means "killed by signal N", so anything in 129..192 without a
+# specific entry is rendered as that. Everything else keeps the bare number.
+_EXIT_MEANINGS = {
+    1: "general error", 2: "usage error", 126: "not executable",
+    127: "command not found", 128: "bad exit code", 130: "interrupted (Ctrl-C)",
+    134: "aborted", 137: "killed — out of memory or SIGKILL", 139: "segfault",
+    143: "terminated (SIGTERM)",
+}
+# A result that's ONLY an exit/error code — no message to describe it.
+_BARE_CODE_RE = re.compile(r"(?i)^(?:exit code|exit status|error|command failed)[\s:]*"
+                           r"(\d+)?[.\s]*$")
+_EXIT_CODE_RE = re.compile(r"(?i)\bexit (?:code|status)\s*(\d+)")
+
+
+def _exit_code_note(code: int) -> str:
+    """A short human gloss for an exit code (empty if the number is self-evident)."""
+    if code in _EXIT_MEANINGS:
+        return _EXIT_MEANINGS[code]
+    if 128 < code < 193:
+        return f"killed by signal {code - 128}"
+    return ""
+
+
+def _describe_error(text: str, cause: str) -> str:
+    """Turn a raw tool_result error into an informative one-liner.
+
+    Prefixes the failing tool's context (``cause`` — "what ran") when the message
+    on its own is a bare code, and glosses cryptic exit codes with their meaning.
+    Never drops information: an already-descriptive message is kept as-is.
+    """
+    first = _strip_inline_md((text or "").strip().splitlines()[0]) if text.strip() else ""
+    # Gloss "exit code N" -> "exit code N (meaning)" wherever it appears.
+    m = _EXIT_CODE_RE.search(first)
+    if m:
+        note = _exit_code_note(int(m.group(1)))
+        if note and "(" not in first:
+            first = f"{first[:m.end()]} ({note}){first[m.end():]}"
+    # A code-only line says nothing about WHAT failed — lead with the cause instead.
+    if cause and (not first or _BARE_CODE_RE.match((text or "").strip().splitlines()[0])):
+        first = f"{cause} → {first}" if first else cause
+    return redact_secrets(_clip(first, 160))
 # Status icon per subagent state (running / finished / finished-with-error).
 _SUBAGENT_ICON = {"running": "🔄", "done": "✅", "error": "⚠️"}
 # Max per-file lines in the changed-files section (Slack "Show more" collapses it).
@@ -641,7 +684,8 @@ class _ProgressTracker:
         self._mcp: set[str] = set()          # MCP server names used (mcp__<server>__*)
         self._compactions = 0                # times context was auto-compacted
         self._errors = 0                     # tool_result blocks flagged is_error
-        self._error_lines: list[str] = []   # cleaned first line of each error result
+        self._error_lines: list[str] = []   # enriched first line of each error result
+        self._tool_labels: dict[str, str] = {}  # tool_use_id -> "what ran" (for error context)
         self._tool_counts: dict[str, int] = {}  # per-tool-name use counts
         self._subagents = 0                  # Task tool launches (count)
         # Per-subagent runs: {id, type, desc, status} in launch order. Status
@@ -715,10 +759,10 @@ class _ProgressTracker:
                 if is_err:
                     self._errors += 1
                     cleaned = _TAG_RE.sub("", _tool_result_text(block)).strip()
-                    if cleaned:
-                        self._error_lines.append(redact_secrets(
-                            _clip(_strip_inline_md(cleaned.splitlines()[0]), 120)
-                        ))
+                    cause = self._tool_labels.get(block.get("tool_use_id") or "", "")
+                    line = _describe_error(cleaned, cause)
+                    if line:
+                        self._error_lines.append(line)
                     self._dirty = True
         elif etype == "system":
             if event.get("model"):
@@ -834,6 +878,11 @@ class _ProgressTracker:
         elif name in ("WebFetch", "WebSearch"):
             ref = inp.get("url") or inp.get("query") or ""
             arg = f"`{_clip(ref, 120)}`" if ref else ""
+        # Remember what this tool ran, keyed by id, so a later error result can
+        # name its cause ("`npm build` → exit 2") instead of a bare code.
+        tool_id = block.get("id") or ""
+        if tool_id:
+            self._tool_labels[tool_id] = _clip((f"{verb} {arg}".strip() or name), 120)
         self._push(f"{emoji} {verb} {arg}".strip())
 
     def _ingest_todos(self, inp: dict) -> None:
@@ -939,14 +988,17 @@ class _ProgressTracker:
         return "\n".join(lines)
 
     def _errors_block(self) -> str:
-        """Errors with their text — the live status only (empty when none).
+        """Non-blocking tool errors with their text — live status only (empty when none).
 
-        The dimmed meta shows just the count (⚠️ N errors); the detail lives here
+        These are never terminal — they're friction the agent saw and worked
+        around, worth surfacing as a hint that tooling or instructions could be
+        better. Deliberately plain (no icon, no colour): a calm, informative log,
+        not an alarm. The dimmed meta shows just the count; the detail lives here
         so it doesn't ride on the final reply.
         """
         if not self._errors:
             return ""
-        lines = [f"⚠️ *{self._errors} error{'s' if self._errors != 1 else ''}*"]
+        lines = [f"*{self._errors} error{'s' if self._errors != 1 else ''}*"]
         for line in self._error_lines[-_ERRORS_MAX:]:
             lines.append(f"• {line}")
         return "\n".join(lines)
@@ -981,7 +1033,7 @@ class _ProgressTracker:
         if self._compactions:
             line_a.append(f"🗜️ compacted {self._compactions}×")
         if self._errors:  # count only here; the text lives in the live error block
-            line_a.append(f"⚠️ {self._errors} error{'s' if self._errors != 1 else ''}")
+            line_a.append(f"{self._errors} error{'s' if self._errors != 1 else ''}")
         line_a.append(elapsed)
 
         line_b: list[str] = []
@@ -1059,7 +1111,7 @@ class _ProgressTracker:
             head_parts.append(f"+{self._added}/−{self._removed}")
         head_parts.append(f"{self._tool_count} tool{'s' if self._tool_count != 1 else ''}")
         if self._errors:
-            head_parts.append(f"⚠️ {self._errors} error{'s' if self._errors != 1 else ''}")
+            head_parts.append(f"{self._errors} error{'s' if self._errors != 1 else ''}")
         head_parts.append(elapsed)
         return "✅ Done · " + " · ".join(head_parts)
 

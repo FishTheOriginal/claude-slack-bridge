@@ -19,6 +19,7 @@ SECURITY_LOG_UNAUTHORIZED   Emit a warning log on each denial; default "true".
 """
 
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -201,11 +202,38 @@ _SECRET_PAIRS: list[tuple[re.Pattern, int]] = [
                 r"\s*[=:]\s*('[^']*'|\"[^\"]*\"|\S+)"), 1),
     # Long-form CLI credential flags: --password VALUE / --token=VALUE.
     (re.compile(r"(?i)--(?:password|pass|secret|token|api[_-]?key)(?:=|\s+)(\S+)"), 1),
-    # Generic env assignment whose value looks like a token: long and mixing
-    # letters with digits. Catches T=ogk2… / FOO=ab12… that no name rule covers.
-    (re.compile(r"(?<![\w/.-])[A-Za-z_]\w{0,40}="
-                r"((?=[^\s]*[A-Za-z])(?=[^\s]*\d)[A-Za-z0-9+/_=-]{24,})(?![\w])"), 1),
 ]
+
+# Generic unnamed tokens (e.g. ``T=ogk2r42…``) that no name/format rule covers.
+# One principled axis instead of hand-tuned shape rules: an assignment value is
+# masked only when it's both long enough and high-entropy (random-looking). Real
+# tokens clear the bar; ``RUN=build-2026-06-30``, paths and words don't. Tunable
+# via the two knobs below — raise them to redact less, lower to redact more.
+_ENTROPY_MIN_LEN = 20         # values shorter than this are left alone
+# Shannon bits/char. Measured separation: structured values (paths ~4.0, version
+# strings ~4.0, dated build ids ~3.7) sit below this; random tokens (~4.7+) clear
+# it. 4.2 keeps ``OUT=/home/…`` and ``v1.2.3-…`` readable while masking ``T=ogk2…``.
+_ENTROPY_MIN_BITS = 4.2
+_ASSIGN_RE = re.compile(r"(?<![\w/.-])([A-Za-z_]\w{0,40})=([^\s'\"]{%d,})" % _ENTROPY_MIN_LEN)
+
+
+def _shannon_entropy(s: str) -> float:
+    """Shannon entropy of *s* in bits per character (0 for empty/uniform)."""
+    if not s:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _mask_high_entropy_assign(m: "re.Match") -> str:
+    """Mask ``NAME=value`` only when the value looks like a random token."""
+    name, value = m.group(1), m.group(2)
+    if _shannon_entropy(value) >= _ENTROPY_MIN_BITS:
+        return f"{name}={REDACTED}"
+    return m.group(0)
 
 
 def redact_secrets(text: str) -> str:
@@ -222,6 +250,9 @@ def redact_secrets(text: str) -> str:
         text = pat.sub(REDACTED, text)
     for pat, grp in _SECRET_PAIRS:
         text = pat.sub(lambda m, g=grp: _mask_group(m, g), text)
+    # Named/formatted secrets are masked above regardless of entropy; this last
+    # pass catches the unnamed high-entropy leftovers without over-redacting.
+    text = _ASSIGN_RE.sub(_mask_high_entropy_assign, text)
     return text
 
 
