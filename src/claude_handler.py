@@ -1042,6 +1042,10 @@ class _ProgressTracker:
         if self._tool_counts:
             head += f" ({self._tool_breakdown()})"
         line_a: list[str] = [head]
+        if self._files:  # files changed + line churn, mirroring the files block header
+            n = len(self._files)
+            churn = f" (+{self._added}/−{self._removed})" if (self._added or self._removed) else ""
+            line_a.append(f"{n} file{'s' if n != 1 else ''} changed{churn}")
         if self._subagents:
             line_a.append(f"🤖 {self._subagents} subagent{'s' if self._subagents != 1 else ''}")
         if self._compactions:
