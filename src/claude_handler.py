@@ -71,12 +71,18 @@ CTX_NUDGE_AGENT = os.environ.get("CTX_NUDGE_AGENT", "true").strip().lower() not 
     "0", "false", "no", "off",
 )
 # Appended to the turn's prompt (active turn, not system prompt — more reliably
-# acted on). {pct} is the thread's last-known context %.
-_CTX_NUDGE_NOTE = (
-    "\n\n[context: this session is ~{pct}% full and getting heavy. Remind the user "
-    "it's a good time to reach a checkpoint and continue in a fresh session, and "
-    "help make it easy — briefly offer a handoff. Your part is to remind and help, "
-    "not to switch anything yourself.]"
+# acted on) while ctx >= CTX_WARN_PCT. Two signals: the checkpoint clause is
+# always included (the agent decides WHEN to raise it); the urgency clause is
+# added only when context crosses into a worse band (once per escalation).
+_CTX_NOTE_HEAD = "this session is ~{pct}% full."
+_CTX_NOTE_URGENCY = (
+    " It just crossed into a heavier usage zone — briefly flag to the user that "
+    "it's becoming time to plan a fresh session."
+)
+_CTX_NOTE_CHECKPOINT = (
+    " If you're at a natural checkpoint (task finished / committed / tests green), "
+    "recommend continuing in a fresh thread now and offer a short handoff; if you're "
+    "mid-task, don't raise it. You can't switch sessions yourself."
 )
 
 
@@ -1105,26 +1111,33 @@ class ClaudeHandler:
     # ------------------------------------------------------------------
 
     def _maybe_ctx_nudge(self, thread_ts: str | None, prompt: str) -> str:
-        """Append the context note so the agent weaves a wrap-up/new-session
-        recommendation into its own reply.
+        """Append the context note so the agent raises a fresh-session recommendation
+        in its own reply, gated on the thread's last-known ``ctx_pct``.
 
-        Reads the thread's last-known ``ctx_pct`` (persisted at the end of each
-        run). Fires when it's >= CTX_WARN_PCT and context has crossed into a
-        *worse* severity band than the last nudge (🟠→🔴→🚨) — so it recurs as the
-        thread grows, but never on every reply. ``ctx_nudged`` stores that band.
+        While ctx >= CTX_WARN_PCT the note always carries the CHECKPOINT clause
+        (the agent decides whether it's a good moment). The URGENCY clause is added
+        only when context has crossed into a worse severity band than last time
+        (🟠→🔴→🚨), i.e. once per escalation; ``ctx_nudged`` stores that band.
         """
         if not (CTX_NUDGE_AGENT and CTX_WARN_PCT > 0 and thread_ts):
             return prompt
         rec = session_store.load(self._store_path).get(thread_ts) or {}
         pct = rec.get("ctx_pct")
-        if not isinstance(pct, int) or pct < CTX_WARN_PCT:
+        if not isinstance(pct, int) or pct < CTX_WARN_PCT:  # not in a recommended zone
             return prompt
         band = _ctx_band(pct)
-        if band <= int(rec.get("ctx_nudged") or 0):  # already nudged at this band or worse
-            return prompt
-        session_store.upsert(thread_ts, ctx_nudged=band, path=self._store_path)
-        logger.info("ctx nudge appended for thread %s at %d%% (band %d)", thread_ts, pct, band)
-        return prompt + _CTX_NUDGE_NOTE.format(pct=pct)
+        escalated = band > int(rec.get("ctx_nudged") or 0)
+        if escalated:
+            session_store.upsert(thread_ts, ctx_nudged=band, path=self._store_path)
+        note = "\n\n[context: " + _CTX_NOTE_HEAD.format(pct=pct)
+        if escalated:
+            note += _CTX_NOTE_URGENCY
+        note += _CTX_NOTE_CHECKPOINT + "]"
+        logger.info(
+            "ctx nudge appended for thread %s at %d%% (band %d, escalated=%s)",
+            thread_ts, pct, band, escalated,
+        )
+        return prompt + note
 
     async def handle_message(
         self, channel: str, message_ts: str, text: str,

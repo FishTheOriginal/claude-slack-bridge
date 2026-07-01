@@ -373,8 +373,9 @@ class TestRunClaudeErrorClassification:
 
 
 class TestCtxNudge:
-    """The context note appended to the next turn so the agent recommends a fresh
-    session in its own reply — fires per worsening severity band, not every reply."""
+    """The context note appended to the next turn so the agent raises a fresh-session
+    recommendation in its own reply. Two signals: the CHECKPOINT clause is always
+    present in-zone; the URGENCY clause fires once per worsening band."""
 
     def _handler(self, tmp_path):
         return ClaudeHandler(FakeSlackClient(), store_path=_store(tmp_path))
@@ -384,22 +385,23 @@ class TestCtxNudge:
         session_store.upsert("T", ctx_pct=30, path=h._store_path)
         assert h._maybe_ctx_nudge("T", "hi") == "hi"
 
-    def test_nudge_once_per_band(self, tmp_path):
+    def test_checkpoint_always_urgency_once_per_band(self, tmp_path):
         h = self._handler(tmp_path)
         session_store.upsert("T", ctx_pct=55, path=h._store_path)  # 🟠 band 2
-        out = h._maybe_ctx_nudge("T", "hi")
-        assert out.startswith("hi") and "55%" in out and "fresh session" in out
+        out1 = h._maybe_ctx_nudge("T", "hi")
+        assert "55%" in out1 and "checkpoint" in out1 and "heavier usage zone" in out1
         assert session_store.load(h._store_path)["T"]["ctx_nudged"] == 2
-        assert h._maybe_ctx_nudge("T", "hi") == "hi"   # same band -> silent
+        out2 = h._maybe_ctx_nudge("T", "hi")               # same band
+        assert "checkpoint" in out2                        # checkpoint clause stays
+        assert "heavier usage zone" not in out2            # urgency clause does not repeat
 
-    def test_re_fires_when_context_crosses_into_worse_band(self, tmp_path):
+    def test_urgency_re_fires_on_band_escalation(self, tmp_path):
         h = self._handler(tmp_path)
         session_store.upsert("T", ctx_pct=55, path=h._store_path)  # 🟠 band 2
-        assert "fresh session" in h._maybe_ctx_nudge("T", "hi")
+        assert "heavier usage zone" in h._maybe_ctx_nudge("T", "hi")
         session_store.upsert("T", ctx_pct=70, path=h._store_path)  # 🔴 band 3
-        assert "70%" in h._maybe_ctx_nudge("T", "hi")              # re-fires
+        assert "heavier usage zone" in h._maybe_ctx_nudge("T", "hi")   # re-fires
         assert session_store.load(h._store_path)["T"]["ctx_nudged"] == 3
-        assert h._maybe_ctx_nudge("T", "hi") == "hi"              # band 3 again -> silent
 
     def test_no_nudge_when_disabled(self, tmp_path, monkeypatch):
         monkeypatch.setattr(claude_handler, "CTX_NUDGE_AGENT", False)
