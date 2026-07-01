@@ -4,7 +4,7 @@ import asyncio
 import types
 from unittest.mock import AsyncMock, patch
 
-from slack_daemon import SlackDaemon, _meta_context_block
+from slack_daemon import SlackDaemon, _meta_context_block, _reply_footer_blocks
 
 
 def _run_deliver(channel, thread_ts, response, *, fake_post, upload_return):
@@ -34,7 +34,7 @@ class TestDeliverResponse:
     def test_uploads_existing_path_strips_marker_and_posts_remainder(self, tmp_path):
         posted = {}
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             posted["channel"] = channel
             posted["thread_ts"] = thread_ts
             posted["text"] = text
@@ -63,7 +63,7 @@ class TestDeliverResponse:
         # when the path is bogus, and upload_files is still called with it.
         posted = {}
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             posted["text"] = text
 
         missing = tmp_path / "nope.png"  # never created
@@ -80,7 +80,7 @@ class TestDeliverResponse:
     def test_no_markers_posts_full_text_no_upload(self):
         posted = {}
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             posted["text"] = text
 
         up = _run_deliver(
@@ -93,7 +93,7 @@ class TestDeliverResponse:
     def test_reply_only_marker_posts_nothing(self, tmp_path):
         post_calls = []
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             post_calls.append(text)
 
         chart = tmp_path / "only.png"
@@ -108,7 +108,7 @@ class TestDeliverResponse:
         assert post_calls == []  # no text remained, so no chat_postMessage
 
 
-def _post_with_capture(meta: str):
+def _post_with_capture(footer_blocks):
     """Run the REAL _post_response with a capturing client; return posted kwargs."""
     async def _main():
         posts: list[dict] = []
@@ -120,26 +120,53 @@ def _post_with_capture(meta: str):
 
         d = SlackDaemon(bot_token="xoxb-test", app_token="xapp-test")
         d._app = types.SimpleNamespace(client=_C())  # stub the bolt app's client
-        await d._post_response("C1", "T1", "hello world", meta=meta)
+        await d._post_response("C1", "T1", "hello world", footer_blocks=footer_blocks)
         return posts
 
     return asyncio.run(_main())
 
 
-class TestReplyMetaLine:
-    def test_meta_appended_as_context_block_under_last_message(self):
-        posts = _post_with_capture("2 bash · 1m02s")
-        assert posts, "expected a post"
-        last = posts[-1]["blocks"]
-        assert last[-1]["type"] == "context"            # dimmed, under the reply
-        assert last[-1]["elements"][0]["text"] == "2 bash · 1m02s"
+class _FakeProg:
+    def __init__(self, meta="", files=""):
+        self.meta = meta
+        self.files = files
 
-    def test_no_meta_means_no_context_block(self):
-        posts = _post_with_capture("")
-        assert all(b["type"] != "context" for b in posts[-1]["blocks"])
+
+class _FakeReporter:
+    def __init__(self, progress):
+        self.last_progress = progress
+
+
+class TestReplyFooter:
+    def test_footer_blocks_appended_under_last_message(self):
+        footer = [
+            {"type": "section", "text": {"type": "mrkdwn", "text": "📝 *2 files changed*"}},
+            _meta_context_block("3 tools · 1m02s"),
+        ]
+        blocks = _post_with_capture(footer)[-1]["blocks"]
+        assert blocks[-2]["type"] == "section" and "2 files changed" in blocks[-2]["text"]["text"]
+        assert blocks[-1]["type"] == "context"
+        assert blocks[-1]["elements"][0]["text"] == "3 tools · 1m02s"
+
+    def test_no_footer_means_only_markdown_blocks(self):
+        blocks = _post_with_capture([])[-1]["blocks"]
+        assert all(b["type"] == "markdown" for b in blocks)
 
     def test_meta_context_block_helper(self):
         assert _meta_context_block("") is None
         blk = _meta_context_block("a · b")
-        assert blk["type"] == "context"
-        assert blk["elements"][0]["text"] == "a · b"
+        assert blk["type"] == "context" and blk["elements"][0]["text"] == "a · b"
+
+    def test_footer_from_reporter_has_files_then_meta_with_subagents_and_skills(self):
+        r = _FakeReporter(_FakeProg(
+            meta="3 tools · 🤖 1 subagent · 🧩 brainstorming",
+            files="📝 *1 file changed*\n• `x.py`",
+        ))
+        blocks = _reply_footer_blocks(r)
+        assert blocks[0]["type"] == "section" and "1 file changed" in blocks[0]["text"]["text"]
+        meta_text = blocks[1]["elements"][0]["text"]
+        assert "subagent" in meta_text and "brainstorming" in meta_text  # counts + skills
+
+    def test_footer_empty_without_progress(self):
+        assert _reply_footer_blocks(None) == []
+        assert _reply_footer_blocks(_FakeReporter(None)) == []

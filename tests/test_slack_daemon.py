@@ -12,6 +12,8 @@ class FakeSlackClient:
         self.added: list[dict] = []
         self.removed: list[dict] = []
         self.posted: list[dict] = []
+        self.updated: list[dict] = []
+        self.deleted: list[dict] = []
 
     async def reactions_add(self, **kwargs):
         self.added.append(kwargs)
@@ -24,6 +26,14 @@ class FakeSlackClient:
     async def chat_postMessage(self, **kwargs):
         self.posted.append(kwargs)
         return {"ok": True, "ts": "posted.0"}
+
+    async def chat_update(self, **kwargs):
+        self.updated.append(kwargs)
+        return {"ok": True}
+
+    async def chat_delete(self, **kwargs):
+        self.deleted.append(kwargs)
+        return {"ok": True}
 
 
 def make_daemon(monkeypatch) -> SlackDaemon:
@@ -63,7 +73,7 @@ class TestReactionLifecycle:
         async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None):
             return "the reply"
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             return None
 
         monkeypatch.setattr(d._claude, "handle_message", fake_handle_message)
@@ -85,7 +95,7 @@ class TestReactionLifecycle:
         async def fake_reply(channel, thread_ts, text, files=None, progress_cb=None):
             return "reply"
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             return None
 
         monkeypatch.setattr(d._claude, "handle_thread_reply", fake_reply)
@@ -192,7 +202,7 @@ class TestStoppedSuppression:
 
         posted = []
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             posted.append((thread_ts, text))
 
         monkeypatch.setattr(d._claude, "handle_message", fake_handle_message)
@@ -211,7 +221,7 @@ class TestStoppedSuppression:
 
         posted = []
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             posted.append((thread_ts, text))
 
         monkeypatch.setattr(d._claude, "handle_message", fake_handle_message)
@@ -220,6 +230,27 @@ class TestStoppedSuppression:
         asyncio.run(d._handle_claude_new_message("C1", "100.1", "hi", "100.1"))
 
         assert posted == [("100.1", "normal reply")]
+
+    def test_live_status_deleted_after_reply(self, monkeypatch):
+        # The reply now carries the summary, so the live status message is removed
+        # on completion (it was posted mid-run via progress_cb).
+        from claude_handler import _Progress
+        d = make_daemon(monkeypatch)
+
+        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None):
+            await progress_cb(_Progress(live="working", summary="s", done=False, meta="1 tool · 5s"))
+            return "the reply"
+
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
+            return None
+
+        monkeypatch.setattr(d._claude, "handle_message", fake_handle_message)
+        monkeypatch.setattr(d, "_post_response", fake_post)
+
+        asyncio.run(d._handle_claude_new_message("C1", "100.1", "hi", "100.1"))
+
+        assert d._app.client.posted, "status should have been posted mid-run"
+        assert any(c.get("ts") == "posted.0" for c in d._app.client.deleted)  # then removed
 
     def test_stopped_flag_cleared_even_when_run_raises(self, monkeypatch):
         # If the run is marked stopped and then raises before the suppression
@@ -248,7 +279,7 @@ class TestStoppedSuppression:
 
         posted = []
 
-        async def fake_post(channel, thread_ts, text, meta=""):
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
             posted.append((thread_ts, text))
 
         monkeypatch.setattr(d._claude, "handle_thread_reply", fake_reply)

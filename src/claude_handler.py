@@ -936,7 +936,11 @@ class _ProgressTracker:
 
     def _meta(self, elapsed: str) -> str:
         """Muted context block: activity line + resource line."""
-        line_a: list[str] = [self._tool_breakdown()]
+        # Lead with the total action count, then the per-tool breakdown.
+        head = f"{self._tool_count} tool{'s' if self._tool_count != 1 else ''}"
+        if self._tool_counts:
+            head += f" ({self._tool_breakdown()})"
+        line_a: list[str] = [head]
         if self._subagents:
             line_a.append(f"🤖 {self._subagents} subagent{'s' if self._subagents != 1 else ''}")
         if self._compactions:
