@@ -13,7 +13,7 @@ import claude_handler
 from claude_handler import (
     _DEFAULT_CONTEXT, _fmt_duration, _model_context, _Progress, _ProgressTracker,
 )
-from slack_daemon import _ProgressReporter
+from slack_daemon import _ProgressReporter, _reply_footer_blocks
 
 
 # --- helpers to build CLI stream-json events -------------------------------
@@ -142,20 +142,24 @@ def test_tracker_tracks_line_churn_and_errors():
         {"type": "tool_result", "is_error": True, "content": "boom"}]}})
     snap = t.snapshot(now=1.0)
     assert "+2/−3" in snap.files         # churn shown in the files section
-    assert "⚠️ 1 error: boom" in snap.meta  # error count + last error text
+    assert "⚠️ 1 error" in snap.meta      # COUNT only in the dimmed block
+    assert "boom" not in snap.meta        # error text stays out of the dimmed block
+    assert "boom" in snap.errors          # text lives in the live error block
     assert "+2/−3" in snap.summary       # also surfaced in the final summary
 
 
-def test_tracker_error_strips_tool_use_error_tags():
+def test_tracker_error_block_strips_tool_use_error_tags():
     # tool_result errors arrive wrapped in <tool_use_error>…</tool_use_error>; the
-    # angle brackets render as broken mrkdwn, so they must be stripped for display.
+    # angle brackets render as broken mrkdwn, so they must be stripped. The detail
+    # goes to the live error block; the dimmed meta keeps only the count.
     t = _ProgressTracker(start=0.0)
     t.ingest({"type": "user", "message": {"content": [{"type": "tool_result",
         "is_error": True,
         "content": "<tool_use_error>File has not been read yet. Read it first.</tool_use_error>"}]}})
-    meta = t.snapshot(now=1.0).meta
-    assert "⚠️ 1 error: File has not been read yet. Read it first." in meta
-    assert "tool_use_error" not in meta and "<" not in meta
+    snap = t.snapshot(now=1.0)
+    assert "⚠️ 1 error" in snap.meta and "File has not been read" not in snap.meta
+    assert "File has not been read yet. Read it first." in snap.errors
+    assert "tool_use_error" not in snap.errors and "<" not in snap.errors
 
 
 def test_tracker_tokens_turns_model_and_ctx():
@@ -561,6 +565,24 @@ def test_reporter_remembers_last_meta_for_reply():
     asyncio.run(reporter(_Progress(live="x", summary="s", done=False, meta="2 read · 5s")))
     asyncio.run(reporter(_Progress(live="y", summary="s", done=True, meta="3 read · 9s")))
     assert reporter.last_meta == "3 read · 9s"
+
+
+def test_errors_block_is_live_only_not_in_reply_footer():
+    prog = _Progress(
+        live="🔄 working", summary="s", done=True,
+        meta="3 tools · ⚠️ 1 error · 5s",              # dimmed: count only
+        errors="⚠️ *1 error*\n• boom",                 # detail block (live only)
+        files="📝 *1 file changed*\n• `x.py`",
+    )
+    reporter = _ProgressReporter(_FakeClient(), channel="C1", thread_ts="T1")
+    live = reporter._live_blocks(prog)
+    assert any("• boom" in b["text"]["text"] for b in live if b["type"] == "section")
+    # reply footer: files + meta (count) only — no error DETAIL block
+    reporter.last_progress = prog
+    footer = _reply_footer_blocks(reporter)
+    assert not any(b["type"] == "section" and "• boom" in b["text"]["text"] for b in footer)
+    assert any("file changed" in b["text"]["text"] for b in footer if b["type"] == "section")
+    assert "⚠️ 1 error" in footer[-1]["elements"][0]["text"]  # count rides on the meta
 
 
 def test_reporter_renders_subagents_as_its_own_section():
