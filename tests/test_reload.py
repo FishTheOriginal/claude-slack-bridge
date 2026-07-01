@@ -150,7 +150,7 @@ class TestSelfHealThreadDir:
 
         seen = {}
 
-        async def fake_run(cmd, prompt, cwd=None, thread_ts=None, channel=None):
+        async def fake_run(cmd, prompt, cwd=None, thread_ts=None, channel=None, **kwargs):
             seen["cwd"] = cwd
             return "ok"
 
@@ -172,7 +172,7 @@ class TestSelfHealThreadDir:
 
         seen = {}
 
-        async def fake_run(cmd, prompt, cwd=None, thread_ts=None, channel=None):
+        async def fake_run(cmd, prompt, cwd=None, thread_ts=None, channel=None, **kwargs):
             seen["cwd"] = cwd
             return "ok"
 
