@@ -129,16 +129,25 @@ class _ProgressReporter:
         more" collapse); resources are a grey context block. The error DETAIL block
         sits last, just above the meta, so it tucks under the primary actions/files;
         it is live-only — the reply footer keeps just the count (in the dimmed meta).
+
+        The todos checklist is folded into the top of the next section rather than
+        posted as its own block: standalone, Slack gave it a "Show more" collapse, so
+        riding atop the following section (subagents, else recent actions) keeps the
+        same look minus the collapse — a long combined block truncates its tail
+        (oldest actions), never the checklist.
         """
         def section(text: str) -> dict:
             return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
 
+        todos = getattr(progress, "todos", "")
         blocks: list[dict] = []
-        if getattr(progress, "todos", ""):
-            blocks.append(section(progress.todos))
         if getattr(progress, "subagents", ""):
-            blocks.append(section(progress.subagents))
-        blocks.append(section(progress.live))             # recent actions
+            head = f"{todos}\n\n{progress.subagents}" if todos else progress.subagents
+            blocks.append(section(head))
+            blocks.append(section(progress.live))         # recent actions
+        else:
+            live = f"{todos}\n\n{progress.live}" if todos else progress.live
+            blocks.append(section(live))                  # todos folded atop actions
         if getattr(progress, "files", ""):
             blocks.append(section(progress.files))
         if getattr(progress, "errors", ""):            # last detail before the meta
