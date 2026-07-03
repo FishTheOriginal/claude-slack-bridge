@@ -601,7 +601,9 @@ def test_reporter_renders_meta_as_context_block():
     assert blocks[1]["elements"][0]["text"] == "🔄 1 file · 2 tools · 5s"
 
 
-def test_reporter_renders_todos_as_its_own_section():
+def test_reporter_folds_todos_into_the_actions_section():
+    # Todos are no longer their own block: standalone, Slack gave the section a
+    # "Show more" collapse, so they ride atop the recent-actions block instead.
     client = _FakeClient()
     reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")
     asyncio.run(reporter(_Progress(
@@ -610,8 +612,30 @@ def test_reporter_renders_todos_as_its_own_section():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["section", "section", "context"]  # todos, actions, tally
-    assert "Todos 1/2" in blocks[0]["text"]["text"]    # todos on top now
+    assert kinds == ["section", "context"]             # todos+actions merged, tally
+    head = blocks[0]["text"]["text"]
+    assert "Todos 1/2" in head                         # todos on top
+    assert "🔄 working" in head                         # actions in the same block
+    assert head.index("Todos") < head.index("working")
+
+
+def test_reporter_folds_todos_atop_subagents_when_both_present():
+    # With subagents present, todos fold onto the top of the subagents block so
+    # the checklist still leads and keeps its own place ahead of the actions.
+    client = _FakeClient()
+    reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")
+    asyncio.run(reporter(_Progress(
+        live="🔄 working", summary="s", done=False, meta="2 tools · 5s",
+        todos="📋 *Todos 1/2*\n✅ a\n⬜ b",
+        subagents="🤖 *Subagents 0/1*\n🔄 reviewer — check",
+    )))
+    blocks = client.posts[0]["blocks"]
+    kinds = [b["type"] for b in blocks]
+    assert kinds == ["section", "section", "context"]  # todos+subagents, actions, tally
+    head = blocks[0]["text"]["text"]
+    assert "Todos 1/2" in head and "Subagents 0/1" in head
+    assert head.index("Todos") < head.index("Subagents")
+    assert "🔄 working" in blocks[1]["text"]["text"]    # actions stay their own block
 
 
 def test_reporter_fast_run_keeps_meta_without_posting_status():
