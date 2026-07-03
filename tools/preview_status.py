@@ -111,6 +111,10 @@ def render(blocks) -> str:
     for b in blocks or []:
         if b["type"] == "section":
             out.append(b["text"]["text"])
+        elif b["type"] == "rich_text":
+            # Flatten runs back to text (Slack renders this normal-size, no collapse).
+            for sec in b["elements"]:
+                out.append("".join(r.get("text", "") for r in sec["elements"]))
         elif b["type"] == "context":
             for el in b["elements"]:
                 # Slack renders context blocks small/grey — prefix to suggest "muted".
