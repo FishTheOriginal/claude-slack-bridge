@@ -601,41 +601,52 @@ def test_reporter_renders_meta_as_context_block():
     assert blocks[1]["elements"][0]["text"] == "🔄 1 file · 2 tools · 5s"
 
 
-def test_reporter_folds_todos_into_the_actions_section():
-    # Todos are no longer their own block: standalone, Slack gave the section a
-    # "Show more" collapse, so they ride atop the recent-actions block instead.
+def _rich_text(block: dict) -> str:
+    """Flatten a rich_text block's runs back to plain text (for assertions)."""
+    return "".join(
+        "".join(r.get("text", "") for r in sec["elements"])
+        for sec in block["elements"]
+    )
+
+
+def test_reporter_renders_todos_as_rich_text_never_collapsing():
+    # Todos are a rich_text block, not a section: Slack never gives rich_text a
+    # "Show more" collapse, so the checklist always shows in full at normal size.
     client = _FakeClient()
     reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")
     asyncio.run(reporter(_Progress(
         live="🔄 working", summary="s", done=False,
-        meta="2 read · 5s", todos="📋 *Todos 1/2*\n✅ a\n⬜ b",
+        meta="2 read · 5s", todos="📋 *Todos 1/2*\n`1.` ✅ a\n`2.` ⬜ b",
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["section", "context"]             # todos+actions merged, tally
-    head = blocks[0]["text"]["text"]
-    assert "Todos 1/2" in head                         # todos on top
-    assert "🔄 working" in head                         # actions in the same block
-    assert head.index("Todos") < head.index("working")
+    assert kinds == ["rich_text", "section", "context"]  # todos, actions, tally
+    assert "Todos 1/2" in _rich_text(blocks[0])
+    assert "🔄 working" in blocks[1]["text"]["text"]       # actions stay their own section
+    # Inline styles survive the conversion: the bold header and the `1.` code prefix.
+    runs = blocks[0]["elements"][0]["elements"]
+    assert any(r.get("style", {}).get("bold") for r in runs)
+    assert any(r.get("style", {}).get("code") for r in runs)
 
 
-def test_reporter_folds_todos_atop_subagents_when_both_present():
-    # With subagents present, todos fold onto the top of the subagents block so
-    # the checklist still leads and keeps its own place ahead of the actions.
+def test_reporter_combines_todos_and_subagents_in_one_rich_text_with_blank_line():
+    # Adjacent blocks render flush, so todos + subagents go in ONE rich_text block
+    # with a blank line between them (the visible gap). Still never collapses.
     client = _FakeClient()
     reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")
     asyncio.run(reporter(_Progress(
         live="🔄 working", summary="s", done=False, meta="2 tools · 5s",
-        todos="📋 *Todos 1/2*\n✅ a\n⬜ b",
+        todos="📋 *Todos 1/2*\n`1.` ✅ a\n`2.` ⬜ b",
         subagents="🤖 *Subagents 0/1*\n🔄 reviewer — check",
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["section", "section", "context"]  # todos+subagents, actions, tally
-    head = blocks[0]["text"]["text"]
-    assert "Todos 1/2" in head and "Subagents 0/1" in head
-    assert head.index("Todos") < head.index("Subagents")
-    assert "🔄 working" in blocks[1]["text"]["text"]    # actions stay their own block
+    assert kinds == ["rich_text", "section", "context"]   # todos+subagents, actions, tally
+    flat = _rich_text(blocks[0])
+    assert "Todos 1/2" in flat and "Subagents 0/1" in flat
+    assert flat.index("Todos") < flat.index("Subagents")  # todos lead
+    assert "\n\n" in flat                                  # blank line separates them
+    assert "🔄 working" in blocks[1]["text"]["text"]
 
 
 def test_reporter_fast_run_keeps_meta_without_posting_status():
@@ -676,7 +687,7 @@ def test_errors_block_is_live_only_not_in_reply_footer():
     assert "1 error" in footer[-1]["elements"][0]["text"]  # count rides on the meta
 
 
-def test_reporter_renders_subagents_as_its_own_section():
+def test_reporter_renders_subagents_as_rich_text():
     client = _FakeClient()
     reporter = _ProgressReporter(client, channel="C1", thread_ts="T1")
     asyncio.run(reporter(_Progress(
@@ -685,8 +696,8 @@ def test_reporter_renders_subagents_as_its_own_section():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["section", "section", "context"]  # subagents, actions, tally
-    assert "Subagents 0/1" in blocks[0]["text"]["text"]
+    assert kinds == ["rich_text", "section", "context"]  # subagents, actions, tally
+    assert "Subagents 0/1" in _rich_text(blocks[0])
 
 
 def test_reporter_renders_files_as_its_own_section():

@@ -66,6 +66,60 @@ def _meta_context_block(meta: str) -> "dict | None":
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": meta}]}
 
 
+def _rich_runs(line: str) -> list[dict]:
+    """Split one status line into rich_text runs, honouring our two inline styles:
+    ``*bold*`` and ``` `code` ```. Everything else (emoji, plain text) is a plain
+    run. Our status strings only ever use those two markers, so a tiny toggling
+    tokenizer is enough — no general markdown parser needed."""
+    runs: list[dict] = []
+    buf = ""
+    bold = code = False
+
+    def flush() -> None:
+        nonlocal buf
+        if not buf:
+            return
+        style = {}
+        if bold:
+            style["bold"] = True
+        if code:
+            style["code"] = True
+        run = {"type": "text", "text": buf}
+        if style:
+            run["style"] = style
+        runs.append(run)
+        buf = ""
+
+    for ch in line:
+        if ch == "*" and not code:
+            flush()
+            bold = not bold
+        elif ch == "`":
+            flush()
+            code = not code
+        else:
+            buf += ch
+    flush()
+    return runs
+
+
+def _rich_text_block(text: str) -> dict:
+    """Render our status mrkdwn as a Slack ``rich_text`` block.
+
+    Unlike a ``section``, a ``rich_text`` block is never given Slack's own "Show
+    more" collapse, so the todos checklist / subagents list always shows in full
+    at normal size — a ``section`` collapses into a box once it grows tall. Lines
+    are joined with newline runs inside one ``rich_text_section``.
+    """
+    elements: list[dict] = []
+    for i, line in enumerate(text.split("\n")):
+        if i:
+            elements.append({"type": "text", "text": "\n"})
+        elements.extend(_rich_runs(line))
+    return {"type": "rich_text",
+            "elements": [{"type": "rich_text_section", "elements": elements}]}
+
+
 def _reply_footer_blocks(reporter: "Any | None") -> list[dict]:
     """Blocks appended under the final reply so it carries the run's summary once
     the live status is removed: the changed-files list, then the dimmed meta line
@@ -125,29 +179,27 @@ class _ProgressReporter:
     def _live_blocks(self, progress: Any) -> list[dict]:
         """Order: todos, subagents, recent actions, changed files, errors, resources.
 
-        Every block is a full mrkdwn section (a long one gets Slack's own "Show
-        more" collapse); resources are a grey context block. The error DETAIL block
-        sits last, just above the meta, so it tucks under the primary actions/files;
-        it is live-only — the reply footer keeps just the count (in the dimmed meta).
-
-        The todos checklist is folded into the top of the next section rather than
-        posted as its own block: standalone, Slack gave it a "Show more" collapse, so
-        riding atop the following section (subagents, else recent actions) keeps the
-        same look minus the collapse — a long combined block truncates its tail
-        (oldest actions), never the checklist.
+        Todos and subagents share ONE ``rich_text`` block (joined by a blank line);
+        everything else is a mrkdwn ``section``. That split is deliberate: a
+        ``section`` gets Slack's own "Show more" collapse once it grows tall (fine for
+        the recent-actions log and the changed-files list — they're allowed to
+        collapse), but the checklist and subagents must always show in full, and
+        ``rich_text`` is never collapsed. They go in one block because adjacent blocks
+        render flush — the blank line inside gives the visible gap between them. The
+        error DETAIL block sits last, just above the meta, so it tucks under the
+        primary actions/files; it is live-only — the reply footer keeps just the
+        count (in the dimmed meta). Resources are a grey context block.
         """
         def section(text: str) -> dict:
             return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
 
-        todos = getattr(progress, "todos", "")
         blocks: list[dict] = []
-        if getattr(progress, "subagents", ""):
-            head = f"{todos}\n\n{progress.subagents}" if todos else progress.subagents
-            blocks.append(section(head))
-            blocks.append(section(progress.live))         # recent actions
-        else:
-            live = f"{todos}\n\n{progress.live}" if todos else progress.live
-            blocks.append(section(live))                  # todos folded atop actions
+        # Todos + subagents in one rich_text block, blank line between (never collapses).
+        top = [t for t in (getattr(progress, "todos", ""),
+                            getattr(progress, "subagents", "")) if t]
+        if top:
+            blocks.append(_rich_text_block("\n\n".join(top)))
+        blocks.append(section(progress.live))             # recent actions (may collapse)
         if getattr(progress, "files", ""):
             blocks.append(section(progress.files))
         if getattr(progress, "errors", ""):            # last detail before the meta
