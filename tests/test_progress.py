@@ -597,8 +597,10 @@ def test_reporter_renders_meta_as_context_block():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["section", "context"]   # action lines + muted tally, no button
-    assert blocks[1]["elements"][0]["text"] == "🔄 1 file · 2 tools · 5s"
+    # rich_text (banner + Actions title); section (action lines); context (tally).
+    assert kinds == ["rich_text", "section", "context"]
+    assert "not the reply" in _rich_text(blocks[0])         # banner folded into the header
+    assert blocks[-1]["elements"][0]["text"] == "🔄 1 file · 2 tools · 5s"
 
 
 def _rich_text(block: dict) -> str:
@@ -620,7 +622,8 @@ def test_reporter_renders_todos_as_rich_text_never_collapsing():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["rich_text", "section", "context"]  # todos, actions, tally
+    assert kinds == ["rich_text", "section", "context"]  # banner+todos, actions, tally
+    assert "not the reply" in _rich_text(blocks[0])       # banner folded into the header
     assert "Todos 1/2" in _rich_text(blocks[0])
     assert "🔄 working" in blocks[1]["text"]["text"]       # actions stay their own section
     # Inline styles survive the conversion: the bold header and the `1.` code prefix.
@@ -641,8 +644,9 @@ def test_reporter_combines_todos_and_subagents_in_one_rich_text_with_blank_line(
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["rich_text", "section", "context"]   # todos+subagents, actions, tally
+    assert kinds == ["rich_text", "section", "context"]   # banner+todos+subagents, actions, tally
     flat = _rich_text(blocks[0])
+    assert "not the reply" in flat                         # banner folded into the header
     assert "Todos 1/2" in flat and "Subagents 0/1" in flat
     assert flat.index("Todos") < flat.index("Subagents")  # todos lead
     assert "\n\n" in flat                                  # blank line separates them
@@ -696,7 +700,7 @@ def test_reporter_renders_subagents_as_rich_text():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["rich_text", "section", "context"]  # subagents, actions, tally
+    assert kinds == ["rich_text", "section", "context"]  # banner+subagents, actions, tally
     assert "Subagents 0/1" in _rich_text(blocks[0])
 
 
@@ -709,8 +713,9 @@ def test_reporter_renders_files_as_its_own_section():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["section", "section", "context"]  # actions, files, tally
-    assert "1 file changed" in blocks[1]["text"]["text"]
+    # rich_text (banner + Actions title); section (actions log); section (files); context (tally).
+    assert kinds == ["rich_text", "section", "section", "context"]
+    assert "1 file changed" in blocks[2]["text"]["text"]
 
 
 def test_reporter_done_snapshot_renders_summary():
@@ -719,7 +724,12 @@ def test_reporter_done_snapshot_renders_summary():
     asyncio.run(reporter(_Progress(live="🔄 working", summary="✅ done", done=False)))
     asyncio.run(reporter(_Progress(live="🔄 working", summary="✅ done", done=True)))
     assert client.updates[-1]["text"] == "✅ done"       # summary, not live
-    assert not _has_actions(client.updates[-1]["blocks"])
+    # Even a lingering done window must read as "not the reply" (delete() can lag);
+    # the summary rides bold in the rich_text header, so the blank-line gap applies.
+    blocks = client.updates[-1]["blocks"]
+    assert blocks[0]["type"] == "rich_text"
+    assert "not the reply" in _rich_text(blocks[0])
+    assert not _has_actions(blocks)
     assert reporter.posted_ts == "1700000000.0001"  # kept for reaction cleanup
 
 

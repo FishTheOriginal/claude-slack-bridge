@@ -120,6 +120,15 @@ def _rich_text_block(text: str) -> dict:
             "elements": [{"type": "rich_text_section", "elements": elements}]}
 
 
+# Banner at the top of the RUNNING status so its frequent in-place edits aren't
+# mistaken for the actual reply (which posts as a separate message when the run
+# ends). Plain text after the bold "Working…": it rides inside the rich_text header
+# (for the blank-line gap), and the converter only styles * and ` — not _ (content
+# can contain underscores). The DONE render tags its summary with _DONE_TAG instead.
+_LIVE_BANNER = "🔄 *Working…*  ·  live status — not the reply"
+_DONE_TAG = "  ·  not the reply"
+
+
 def _reply_footer_blocks(reporter: "Any | None") -> list[dict]:
     """Blocks appended under the final reply so it carries the run's summary once
     the live status is removed: the changed-files list, then the dimmed meta line
@@ -176,7 +185,7 @@ class _ProgressReporter:
         """True while the status message still exists (not deleted)."""
         return self._status_ts is not None
 
-    def _live_blocks(self, progress: Any) -> list[dict]:
+    def _live_blocks(self, progress: Any, banner: str = "") -> list[dict]:
         """Order: todos, subagents, recent actions, changed files, errors, resources.
 
         Todos and subagents share ONE ``rich_text`` block (joined by a blank line);
@@ -194,12 +203,19 @@ class _ProgressReporter:
             return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
 
         blocks: list[dict] = []
-        # Todos + subagents in one rich_text block, blank line between (never collapses).
-        top = [t for t in (getattr(progress, "todos", ""),
-                            getattr(progress, "subagents", "")) if t]
-        if top:
-            blocks.append(_rich_text_block("\n\n".join(top)))
-        blocks.append(section(progress.live))             # recent actions (may collapse)
+        # Todos, subagents, and the Actions TITLE all ride in ONE rich_text block,
+        # each separated by a blank line. rich_text preserves the "\n\n" gap and never
+        # collapses; a mrkdwn section trims a leading newline, so it can't add a gap of
+        # its own — that's why the title lives here, not on the log section. The action
+        # log is the section right below: collapsible, flush under its title. So every
+        # gap (todos↕subagents↕Actions) is the same blank line, and the title stays
+        # visible even when Slack collapses the tall log.
+        heads = [banner] if banner else []                # running-status banner, if any
+        heads += [t for t in (getattr(progress, "todos", ""),
+                              getattr(progress, "subagents", "")) if t]
+        heads.append("🛠️ *Actions*")
+        blocks.append(_rich_text_block("\n\n".join(heads)))
+        blocks.append(section(progress.live))             # action log (may collapse)
         if getattr(progress, "files", ""):
             blocks.append(section(progress.files))
         if getattr(progress, "errors", ""):            # last detail before the meta
@@ -220,16 +236,20 @@ class _ProgressReporter:
         # status message — that would be the spam short runs are meant to avoid.
         if progress.done and self._status_ts is None:
             return
-        # Done -> "✅ Done" headline on top, then the FULL live view kept below
-        # (todos, actions, files, grey resources) — not collapsed to one line.
+        # Done -> the summary rides as the header's first line (bold), then the FULL
+        # live view below. Folding it into the rich_text header (rather than a separate
+        # section) gives it the same blank-line gap before the checklist. delete() can
+        # lag, so the summary carries _DONE_TAG — even a lingering done window reads as
+        # "not the reply". Whole line bold via * (the converter styles */`, not _).
         if progress.done:
             text = progress.summary
-            blocks = [
-                {"type": "section", "text": {"type": "mrkdwn", "text": progress.summary}}
-            ] + self._live_blocks(progress)
+            blocks = self._live_blocks(
+                progress, banner=f"*{progress.summary}{_DONE_TAG}*")
         else:
             text = progress.live
-            blocks = self._live_blocks(progress)
+            # Banner folded into the rich_text header (first line, blank line before the
+            # checklist) so this frequently-updating window isn't mistaken for the reply.
+            blocks = self._live_blocks(progress, banner=_LIVE_BANNER)
         if self._status_ts is None:
             resp = await self._client.chat_postMessage(
                 channel=self._channel, thread_ts=self._thread_ts, text=text, blocks=blocks,
