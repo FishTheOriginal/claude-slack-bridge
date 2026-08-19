@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import urllib.request
+from datetime import datetime, timezone
 
 _ENDPOINT = "https://api.anthropic.com/api/oauth/usage"
 _OAUTH_BETA = "oauth-2025-04-20"
@@ -84,19 +85,43 @@ async def get(now: float) -> "dict | None":
         return _cache["data"]
 
 
-def format_status(data: "dict | None", icon) -> "str | None":
-    """Build the plan-quota status segment, e.g. ``🟢 5h 17% · 🟠 wk 52% · Fable 70%``.
+def _until(resets_at: "str | None", now: datetime) -> str:
+    """Compact time-until-reset for an ISO-8601 ``resets_at``: ``40m`` / ``3h`` /
+    ``4d``. ``""`` when missing/unparseable (fail open), ``now`` if already past."""
+    if not resets_at:
+        return ""
+    try:
+        t = datetime.fromisoformat(resets_at)
+    except (ValueError, TypeError):
+        return ""
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    secs = (t - now).total_seconds()
+    if secs <= 0:
+        return "now"
+    if secs < 3600:
+        return f"{int(secs // 60)}m"
+    if secs < 86400:
+        return f"{int(secs // 3600)}h"
+    return f"{int(secs // 86400)}d"
+
+
+def format_status(data: "dict | None", icon, now: "datetime | None" = None) -> "str | None":
+    """Build the plan-quota status segment, e.g. ``🟢 5h 17% ⟳1h · 🟠 wk 52% ⟳4d · 🔴 Fable 70%``.
 
     Uses the API's ``limits`` list (forward-compatible): the 5-hour session bucket,
     the weekly all-models bucket, then any *active* model-scoped bucket (a model
-    with its own special quota, e.g. Fable). ``icon`` maps a percent (int) → glyph.
-    Returns ``None`` when nothing usable is present.
+    with its own special quota, e.g. Fable). ``icon`` maps a percent (int) → glyph;
+    ``⟳`` marks the compact time until that window resets (5h + weekly only — the
+    scoped bucket shares the weekly reset). Returns ``None`` when nothing usable.
     """
     if not isinstance(data, dict):
         return None
     limits = data.get("limits")
     if not isinstance(limits, list):
         return None
+    if now is None:
+        now = datetime.now(timezone.utc)
     session: "str | None" = None
     weekly: "str | None" = None
     scoped: list[str] = []
@@ -106,9 +131,11 @@ def format_status(data: "dict | None", icon) -> "str | None":
         kind = lim.get("kind")
         p = round(lim.get("percent") or 0)
         if kind == "session":
-            session = f"{icon(p)} 5h {p}%"
+            r = _until(lim.get("resets_at"), now)
+            session = f"{icon(p)} 5h {p}%" + (f" ⟳{r}" if r else "")
         elif kind == "weekly_all":
-            weekly = f"{icon(p)} wk {p}%"
+            r = _until(lim.get("resets_at"), now)
+            weekly = f"{icon(p)} wk {p}%" + (f" ⟳{r}" if r else "")
         elif kind == "weekly_scoped" and lim.get("is_active"):
             name = (((lim.get("scope") or {}).get("model") or {}).get("display_name")) or "scoped"
             scoped.append(f"{icon(p)} {name} {p}%")
@@ -118,14 +145,19 @@ def format_status(data: "dict | None", icon) -> "str | None":
 
 def demo() -> None:
     """Self-check: format_status parses a real payload and fails open. Run: ``python quota.py``."""
+    now = datetime(2026, 8, 19, 22, 50, tzinfo=timezone.utc)
     sample = {"limits": [
-        {"kind": "session", "percent": 17, "is_active": False},
-        {"kind": "weekly_all", "percent": 52, "is_active": False},
+        {"kind": "session", "percent": 17, "is_active": False,
+         "resets_at": "2026-08-20T00:10:00+00:00"},           # +1h20m -> 1h
+        {"kind": "weekly_all", "percent": 52, "is_active": False,
+         "resets_at": "2026-08-24T14:00:00+00:00"},           # +4d15h -> 4d
         {"kind": "weekly_scoped", "percent": 70, "is_active": True,
          "scope": {"model": {"id": None, "display_name": "Fable"}}},
     ]}
-    out = format_status(sample, lambda p: f"[{p}]")
-    assert out == "[17] 5h 17% · [52] wk 52% · [70] Fable 70%", out
+    out = format_status(sample, lambda p: f"[{p}]", now=now)
+    assert out == "[17] 5h 17% ⟳1h · [52] wk 52% ⟳4d · [70] Fable 70%", out
+    assert _until("2026-08-19T23:20:00+00:00", now) == "30m"   # +30m
+    assert _until(None, now) == "" and _until("garbage", now) == ""
     # inactive scoped is dropped; unknown model name falls back to "scoped"
     assert format_status({"limits": [{"kind": "weekly_all", "percent": 3}]}, lambda p: "•") == "• wk 3%"
     assert format_status({"limits": [
