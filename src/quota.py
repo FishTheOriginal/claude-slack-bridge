@@ -85,32 +85,34 @@ async def get(now: float) -> "dict | None":
 
 
 def format_status(data: "dict | None", icon) -> "str | None":
-    """Build the plan-quota status segment, e.g. ``🟠 wk 52% · Fable 70%``.
+    """Build the plan-quota status segment, e.g. ``🟢 5h 17% · 🟠 wk 52% · Fable 70%``.
 
-    Uses the API's ``limits`` list (forward-compatible): the weekly all-models
-    bucket, followed by any *active* model-scoped bucket (a model with its own
-    special quota, e.g. Fable). ``icon`` maps a percent (int) → glyph. Returns
-    ``None`` when nothing usable is present.
+    Uses the API's ``limits`` list (forward-compatible): the 5-hour session bucket,
+    the weekly all-models bucket, then any *active* model-scoped bucket (a model
+    with its own special quota, e.g. Fable). ``icon`` maps a percent (int) → glyph.
+    Returns ``None`` when nothing usable is present.
     """
     if not isinstance(data, dict):
         return None
     limits = data.get("limits")
     if not isinstance(limits, list):
         return None
+    session: "str | None" = None
     weekly: "str | None" = None
     scoped: list[str] = []
     for lim in limits:
         if not isinstance(lim, dict):
             continue
         kind = lim.get("kind")
-        if kind == "weekly_all":
-            p = round(lim.get("percent") or 0)
+        p = round(lim.get("percent") or 0)
+        if kind == "session":
+            session = f"{icon(p)} 5h {p}%"
+        elif kind == "weekly_all":
             weekly = f"{icon(p)} wk {p}%"
         elif kind == "weekly_scoped" and lim.get("is_active"):
-            p = round(lim.get("percent") or 0)
             name = (((lim.get("scope") or {}).get("model") or {}).get("display_name")) or "scoped"
-            scoped.append(f"{name} {p}%")
-    segs = ([weekly] if weekly else []) + scoped
+            scoped.append(f"{icon(p)} {name} {p}%")
+    segs = [s for s in (session, weekly) if s] + scoped
     return " · ".join(segs) or None
 
 
@@ -123,11 +125,11 @@ def demo() -> None:
          "scope": {"model": {"id": None, "display_name": "Fable"}}},
     ]}
     out = format_status(sample, lambda p: f"[{p}]")
-    assert out == "[52] wk 52% · Fable 70%", out
+    assert out == "[17] 5h 17% · [52] wk 52% · [70] Fable 70%", out
     # inactive scoped is dropped; unknown model name falls back to "scoped"
     assert format_status({"limits": [{"kind": "weekly_all", "percent": 3}]}, lambda p: "•") == "• wk 3%"
     assert format_status({"limits": [
-        {"kind": "weekly_scoped", "percent": 9, "is_active": True, "scope": {}}]}, lambda p: "•") == "scoped 9%"
+        {"kind": "weekly_scoped", "percent": 9, "is_active": True, "scope": {}}]}, lambda p: "•") == "• scoped 9%"
     # fail-open: bad / empty inputs → None
     for bad in (None, {}, {"limits": None}, {"limits": []}, {"limits": [42]}):
         assert format_status(bad, lambda p: "•") is None, bad

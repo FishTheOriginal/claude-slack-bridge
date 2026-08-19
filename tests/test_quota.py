@@ -9,14 +9,14 @@ def _icon(p):
     return f"[{p}]"
 
 
-def test_format_weekly_and_active_scoped():
+def test_format_session_weekly_and_active_scoped():
     data = {"limits": [
         {"kind": "session", "percent": 17, "is_active": False},
         {"kind": "weekly_all", "percent": 52, "is_active": False},
         {"kind": "weekly_scoped", "percent": 70, "is_active": True,
          "scope": {"model": {"id": None, "display_name": "Fable"}}},
     ]}
-    assert quota.format_status(data, _icon) == "[52] wk 52% · Fable 70%"
+    assert quota.format_status(data, _icon) == "[17] 5h 17% · [52] wk 52% · [70] Fable 70%"
 
 
 def test_inactive_scoped_dropped_and_name_fallback():
@@ -28,7 +28,7 @@ def test_inactive_scoped_dropped_and_name_fallback():
     # active scoped with no model name falls back to "scoped"
     assert quota.format_status(
         {"limits": [{"kind": "weekly_scoped", "percent": 9, "is_active": True, "scope": {}}]},
-        _icon) == "scoped 9%"
+        _icon) == "[9] scoped 9%"
 
 
 def test_fail_open_returns_none():
