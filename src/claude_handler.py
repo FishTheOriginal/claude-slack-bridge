@@ -38,6 +38,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Awaitable, Callable, NamedTuple
 
+import quota
 from security import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -708,6 +709,7 @@ class _ProgressTracker:
         self._subagent_runs: list[dict] = []
         self._todos: list[tuple[str, str]] = []  # (content, status) latest TodoWrite
         self._turns = 0                      # assistant turns (overridden by result)
+        self._usage: "dict | None" = None    # latest plan-quota payload (quota.get)
         self._model = ""                     # from system:init
         self._tok_in = 0
         self._tok_out = 0
@@ -1094,6 +1096,9 @@ class _ProgressTracker:
         line_b.append(elapsed)
         if self._model:
             line_b.append(_short_model(self._model))
+        q = quota.format_status(self._usage, _ctx_icon)  # plan quota: 🟠 wk 52% · Fable 70%
+        if q:
+            line_b.append(q)
 
         line_c: list[str] = []
         if self._skills:
@@ -1629,6 +1634,7 @@ class ClaudeHandler:
                     # posted, keep flushing every tick so elapsed/idle stay live.
                     if progress_cb is not None and (flushed_once or tracker.has_content()):
                         try:
+                            tracker._usage = await quota.get(now)  # 60s-cached, fails open
                             await progress_cb(tracker.snapshot(now, idle=idle))
                             flushed_once = True
                         except Exception as exc:  # noqa: BLE001 — progress is best-effort
@@ -1681,6 +1687,7 @@ class ClaudeHandler:
             # status message in that case — see _ProgressReporter.__call__).
             if progress_cb is not None:
                 with contextlib.suppress(Exception):
+                    tracker._usage = await quota.get(loop.time())  # 60s-cached, fails open
                     await progress_cb(tracker.snapshot(loop.time(), done=True))
             _mark_finished()
             if thread_ts is not None:
