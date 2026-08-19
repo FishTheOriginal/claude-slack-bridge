@@ -1,8 +1,11 @@
 """Unit tests for src/quota.py — plan-quota formatting + the 60s fetch cache."""
 
 import asyncio
+from datetime import datetime, timezone
 
 import quota
+
+_NOW = datetime(2026, 8, 19, 22, 50, tzinfo=timezone.utc)
 
 
 def _icon(p):
@@ -11,12 +14,23 @@ def _icon(p):
 
 def test_format_session_weekly_and_active_scoped():
     data = {"limits": [
-        {"kind": "session", "percent": 17, "is_active": False},
-        {"kind": "weekly_all", "percent": 52, "is_active": False},
+        {"kind": "session", "percent": 17, "is_active": False,
+         "resets_at": "2026-08-20T00:10:00+00:00"},
+        {"kind": "weekly_all", "percent": 52, "is_active": False,
+         "resets_at": "2026-08-24T14:00:00+00:00"},
         {"kind": "weekly_scoped", "percent": 70, "is_active": True,
          "scope": {"model": {"id": None, "display_name": "Fable"}}},
     ]}
-    assert quota.format_status(data, _icon) == "[17] 5h 17% · [52] wk 52% · [70] Fable 70%"
+    assert quota.format_status(data, _icon, now=_NOW) == \
+        "[17] 5h 17% ⟳1h · [52] wk 52% ⟳4d · [70] Fable 70%"
+
+
+def test_until_units_and_fail_open():
+    assert quota._until("2026-08-19T23:20:00+00:00", _NOW) == "30m"
+    assert quota._until("2026-08-20T01:50:00+00:00", _NOW) == "3h"
+    assert quota._until("2026-08-23T22:50:00+00:00", _NOW) == "4d"
+    assert quota._until("2026-08-19T22:00:00+00:00", _NOW) == "now"   # already past
+    assert quota._until(None, _NOW) == "" and quota._until("nope", _NOW) == ""
 
 
 def test_inactive_scoped_dropped_and_name_fallback():
