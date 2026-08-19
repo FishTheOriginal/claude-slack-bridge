@@ -468,8 +468,9 @@ def _strip_inline_md(text: str) -> str:
     return text
 
 
-# Keep the actions section under Slack's ~3000-char block limit (the PROGRESS_ACTIONS
-# count cap and this char cap both apply, whichever hits first).
+# Keep the action log under Slack's per-block size ceiling — it now renders as a
+# rich_text block (never collapsed), so this char cap is what bounds its height/size
+# (the PROGRESS_ACTIONS count cap and this char cap both apply, whichever hits first).
 _ACTIONS_CHARS = 2500
 # Max todo lines shown in the live checklist before collapsing the tail.
 _TODOS_MAX = 15
@@ -682,7 +683,9 @@ class _ProgressTracker:
         self._prior_cost = prior_cost
         self._cap = PROGRESS_ACTIONS if PROGRESS_ACTIONS > 0 else 99
         # Rolling action history (oldest→newest), retained a bit beyond the cap.
-        self._actions: deque[str] = deque(maxlen=max(200, self._cap + 1))
+        # (seq, text) pairs: each line carries the sequence number it was born
+        # with, so removing a merged repeat's stale line never renumbers others.
+        self._actions: deque[tuple[int, str]] = deque(maxlen=max(200, self._cap + 1))
         self._total = 0                      # actions ever recorded
         self._tool_count = 0
         self._files: list[str] = []          # ordered, unique edited/written paths
@@ -693,6 +696,11 @@ class _ProgressTracker:
         self._removed = 0                    # lines removed across edits (churn)
         self._file_added: dict[str, int] = {}    # per-file added lines
         self._file_removed: dict[str, int] = {}  # per-file removed lines
+        # Repeat-edit merger: full path -> {"n": edit count, "line": the exact
+        # (seq, text) tuple currently in the deque for this file, "name": display
+        # name}. Keyed by FULL path so a/x.py and b/x.py never merge; removal is
+        # by tuple, and seq is unique, so it can never hit the wrong file's line.
+        self._edits: dict[str, dict] = {}
         self._skills: list[str] = []         # skill names invoked (ordered, unique)
         self._mcp: set[str] = set()          # MCP server names used (mcp__<server>__*)
         self._compactions = 0                # times context was auto-compacted
@@ -728,18 +736,23 @@ class _ProgressTracker:
         """
         return self._total > 0
 
-    def _push(self, action: str) -> None:
+    def _push(self, action: str) -> "tuple[int, str]":
         """Record the newest action, collapsing consecutive duplicates.
 
         Secrets in the action text (command lines, URLs, prose) are masked here
         so nothing credential-shaped reaches Slack — see security.redact_secrets.
+        Each line is stored as (seq, text) with seq stamped NOW — position-derived
+        numbering would silently shift every older line when the repeat-edit
+        merger removes one mid-deque. Returns the stored tuple for that merger.
         """
         action = redact_secrets(action)
-        if self._actions and self._actions[-1] == action:
-            return
-        self._actions.append(action)
+        if self._actions and self._actions[-1][1] == action:
+            return self._actions[-1]             # consecutive duplicate collapsed
         self._total += 1
+        entry = (self._total, action)
+        self._actions.append(entry)
         self._dirty = True
+        return entry
 
     def ingest(self, event: Any) -> None:
         """Update state from one stream-json event."""
@@ -864,6 +877,7 @@ class _ProgressTracker:
                 self._mcp.add(parts[1])
         emoji, verb = _TOOL_VERB.get(name, ("🔧", name))
         arg = ""
+        label_arg = ""  # error-cause label: what ran, without ticker ×N decoration
         if name == "Skill":
             emoji, verb = "🧩", "Skill"
             arg = f"`{self._skills[-1]}`" if self._skills else ""
@@ -871,17 +885,31 @@ class _ProgressTracker:
             emoji, verb = "🔌", name.split("__")[-1]
         elif name in _EDIT_TOOLS:
             path = inp.get("file_path") or inp.get("notebook_path") or ""
-            if path:
-                if path not in self._file_set:
-                    self._file_set.add(path)
-                    self._files.append(path)
-                arg = f"`{os.path.basename(path)}`"
             a, r = _edit_churn(name, inp)
             self._added += a
             self._removed += r
             if path:
+                if path not in self._file_set:
+                    self._file_set.add(path)
+                    self._files.append(path)
                 self._file_added[path] = self._file_added.get(path, 0) + a
                 self._file_removed[path] = self._file_removed.get(path, 0) + r
+                # Repeat edits of ONE file merge to one ticker line that rides
+                # newest: `foo.py` ×3 (+40/−12). Display only — _total still
+                # counts every edit (via _push below), so numbering stays
+                # monotone and "… and N more" absorbs the collapsed repeats.
+                if path not in self._edits:      # first edit: pick the name once
+                    self._edits[path] = {"n": 0, "line": None,
+                                         "name": self._edit_name(path)}
+                e = self._edits[path]
+                e["n"] += 1
+                arg = label_arg = f"`{e['name']}`"   # label: what ran, no ×N deco
+                if e["n"] > 1:
+                    fa, fr = self._file_added[path], self._file_removed[path]
+                    churn = f" (+{fa}/−{fr})" if (fa or fr) else ""
+                    arg += f" ×{e['n']}{churn}"
+                    if e["line"] in self._actions:   # drop the stale line; may
+                        self._actions.remove(e["line"])  # already be evicted/trimmed
         elif name == "Read":
             self._reads += 1
             path = inp.get("file_path") or ""
@@ -907,9 +935,13 @@ class _ProgressTracker:
         # Remember what this tool ran, keyed by id, so a later error result can
         # name its cause ("`npm build` → exit 2") instead of a bare code.
         tool_id = block.get("id") or ""
-        if tool_id:
-            self._tool_labels[tool_id] = _clip((f"{verb} {arg}".strip() or name), 120)
-        self._push(f"{emoji} {verb} {arg}".strip())
+        if tool_id:  # label = what the tool RAN — not the ticker's ×N display state
+            self._tool_labels[tool_id] = _clip((f"{verb} {label_arg or arg}".strip() or name), 120)
+        pushed = self._push(f"{emoji} {verb} {arg}".strip())
+        if name in _EDIT_TOOLS:
+            p = inp.get("file_path") or inp.get("notebook_path") or ""
+            if p:  # remember the tuple as stored (post-redaction) for later removal
+                self._edits[p]["line"] = pushed
 
     def _ingest_todos(self, inp: dict) -> None:
         """Capture the latest TodoWrite list (it replaces the whole list each call)."""
@@ -936,6 +968,23 @@ class _ProgressTracker:
                 run["status"] = "error" if error else "done"
                 self._dirty = True
                 return
+
+    def _edit_name(self, path: str) -> str:
+        """Display name for an edited file's ticker line.
+
+        Plain basename normally; on a clash with a DIFFERENT tracked path,
+        parent/basename; still clashing, the full path. Pure readability —
+        two `x.py ×N` lines would be ambiguous to the reader. (Removal safety
+        does NOT depend on this: the merger removes by (seq, text) tuple and
+        seq is unique.) Chosen once (at the file's first edit) and kept stable.
+        """
+        taken = {e["name"] for p, e in self._edits.items() if p != path}
+        name = os.path.basename(path)
+        if name in taken:
+            name = os.path.join(os.path.basename(os.path.dirname(path)), name)
+        if name in taken:
+            name = path
+        return name
 
     # -- rendering helpers --------------------------------------------------
 
@@ -1120,12 +1169,13 @@ class _ProgressTracker:
         candidates = list(reversed(self._actions))  # newest first
         shown: list[str] = []
         used = 0
-        # Number actions by their position in the whole run (newest = highest), so
-        # the count is visible and new actions clearly append at the top.
-        for k, line in enumerate(candidates[:self._cap]):
-            numbered = f"`{self._total - k}.` {line}"
+        # Numbers are stamped at push time (newest = highest), so the count is
+        # visible, new actions clearly append at the top, and a merged repeat's
+        # removal never renumbers the lines around it.
+        for seq, line in candidates[:self._cap]:
+            numbered = f"`{seq}.` {line}"
             if shown and used + len(numbered) + 1 > _ACTIONS_CHARS:
-                break                            # keep the section under Slack's limit
+                break                            # keep the block under Slack's limit
             shown.append(numbered)
             used += len(numbered) + 1
         hidden = max(0, self._total - len(shown))   # everything not shown

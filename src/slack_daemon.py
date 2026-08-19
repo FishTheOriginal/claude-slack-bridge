@@ -17,6 +17,7 @@ import asyncio
 import logging
 import os
 import signal
+from pathlib import Path
 from typing import Any
 
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
@@ -189,34 +190,34 @@ class _ProgressReporter:
     def _live_blocks(self, progress: Any, banner: str = "") -> list[dict]:
         """Order: todos, subagents, recent actions, changed files, errors, resources.
 
-        Todos and subagents share ONE ``rich_text`` block (joined by a blank line);
-        everything else is a mrkdwn ``section``. That split is deliberate: a
-        ``section`` gets Slack's own "Show more" collapse once it grows tall (fine for
-        the recent-actions log and the changed-files list — they're allowed to
-        collapse), but the checklist and subagents must always show in full, and
-        ``rich_text`` is never collapsed. They go in one block because adjacent blocks
-        render flush — the blank line inside gives the visible gap between them. The
-        error DETAIL block sits last, just above the meta, so it tucks under the
-        primary actions/files; it is live-only — the reply footer keeps just the
-        count (in the dimmed meta). Resources are a grey context block.
+        Todos+subagents (with the banner and Actions title) share ONE ``rich_text``
+        block, and the action log is its own ``rich_text`` block right below: a
+        mrkdwn ``section`` gets Slack's own "Show more" fold once it grows tall,
+        and that fold RESETS to collapsed on every ~10s edit — reading as flicker —
+        so nothing that updates in place may be a tall section. ``rich_text`` is
+        never collapsed. Size stays sane because snapshot() already caps the log
+        text (_ACTIONS_CHARS) before it gets here. The changed-files list stays a
+        ``section`` (it only grows slowly; collapsing it is fine). The error DETAIL
+        block sits last, just above the meta, so it tucks under the primary
+        actions/files; it is live-only — the reply footer keeps just the count
+        (in the dimmed meta). Resources are a grey context block.
         """
         def section(text: str) -> dict:
             return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
 
         blocks: list[dict] = []
         # Todos, subagents, and the Actions TITLE all ride in ONE rich_text block,
-        # each separated by a blank line. rich_text preserves the "\n\n" gap and never
-        # collapses; a mrkdwn section trims a leading newline, so it can't add a gap of
-        # its own — that's why the title lives here, not on the log section. The action
-        # log is the section right below: collapsible, flush under its title. So every
-        # gap (todos↕subagents↕Actions) is the same blank line, and the title stays
-        # visible even when Slack collapses the tall log.
+        # each separated by a blank line. rich_text preserves the "\n\n" gap; the
+        # action log is a SEPARATE rich_text block so its every-10s rewrite can't
+        # visually disturb the checklist above. Adjacent blocks render flush, so
+        # the log sits directly under its title, and every gap
+        # (todos↕subagents↕Actions) is the same blank line.
         heads = [banner] if banner else []                # running-status banner, if any
         heads += [t for t in (getattr(progress, "todos", ""),
                               getattr(progress, "subagents", "")) if t]
         heads.append("🛠️ *Actions*")
         blocks.append(_rich_text_block("\n\n".join(heads)))
-        blocks.append(section(progress.live))             # action log (may collapse)
+        blocks.append(_rich_text_block(progress.live))    # action log — never collapses
         if getattr(progress, "files", ""):
             blocks.append(section(progress.files))
         if getattr(progress, "errors", ""):            # last detail before the meta
@@ -307,6 +308,40 @@ class SlackDaemon:
         self._app.event("message")(self._handle_slack_message)
         self._app.event("app_mention")(self._handle_app_mention)
         self._app.event("reaction_added")(self._handle_reaction_added)
+
+    def _reload_security(self) -> str:
+        """Re-read .env and rebuild access control, live (no restart).
+
+        security.py reads os.environ once at startup (run-daemon.sh exports .env
+        before exec). To apply SECURITY_* edits — e.g. adding a channel to the
+        allowlist — without a restart, we re-read the .env file into os.environ
+        and rebuild _access_control, so the same RELOAD that refreshes
+        projects.json also refreshes the allowlist. ponytail: reads .env from the
+        repo root — native pm2 deploy only; in Docker the file isn't in the
+        container (env is injected at start), so this is a no-op there — restart
+        to apply.
+        """
+        from dotenv import dotenv_values
+
+        env_path = Path(__file__).resolve().parent.parent / ".env"
+        if not env_path.exists():
+            # Docker injects env at start; no file to re-read, so don't pretend.
+            return "security: no .env file — restart to apply"
+        # Only SECURITY_* is reloadable: scope the blast radius so a RELOAD can't
+        # push unrelated .env edits (tokens, half-saves) into os.environ, which
+        # spawned Claude sessions inherit via os.environ.copy().
+        values = {k: v for k, v in dotenv_values(env_path).items()
+                  if k.startswith("SECURITY_") and v is not None}
+        # Drop SECURITY_* keys no longer in the file so DELETING a line clears it —
+        # dotenv only reports present keys, so without this the old value would
+        # ghost in os.environ until the next restart.
+        for stale in [k for k in os.environ if k.startswith("SECURITY_") and k not in values]:
+            del os.environ[stale]
+        os.environ.update(values)
+        cfg = SecurityConfig.from_env()
+        self._access_control = AccessControl(cfg)
+        return (f"security: enabled={cfg.enabled} "
+                f"channels={len(cfg.allowed_channels)} users={len(cfg.allowed_users)}")
 
     async def _handle_slack_message(self, event: dict[str, Any]) -> None:
         # Filter: Ignore bot messages (prevents self-echo loops).
@@ -619,7 +654,8 @@ class SlackDaemon:
             # with a one-line summary so the CLI can confirm what loaded.
             if parts and parts[0] == "RELOAD":
                 count = await self._claude.reload_projects()
-                summary = f"reloaded {count} channel(s)"
+                sec = self._reload_security()
+                summary = f"reloaded {count} channel(s); {sec}"
                 missing = self._claude.missing_project_dirs()
                 if missing:
                     summary += " — ⚠ {} with missing dir: {}".format(
@@ -674,7 +710,8 @@ class SlackDaemon:
         """Run a projects.json reload triggered by SIGHUP, logging the outcome."""
         try:
             count = await self._claude.reload_projects()
-            logger.info("SIGHUP reload complete: %d channel(s) mapped.", count)
+            sec = self._reload_security()
+            logger.info("SIGHUP reload complete: %d channel(s) mapped; %s", count, sec)
         except Exception as exc:  # noqa: BLE001 — a failed reload must not crash the daemon
             logger.error("SIGHUP reload failed: %s", exc)
 

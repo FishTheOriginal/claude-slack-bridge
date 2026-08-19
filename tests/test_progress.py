@@ -88,6 +88,54 @@ def test_tracker_files_block_shows_per_file_churn():
     assert "`y.py`  +3/−0" in files   # Write counts content lines as additions
 
 
+def test_repeat_edits_merge_to_one_line_with_count_churn_and_monotone_numbers():
+    # Editing one file N times shows ONE ticker line (`foo.py` ×N (+a/−r)) that
+    # rides newest — but every re-edit still counts as a real action: numbering
+    # stays monotone and "… and N more" absorbs the collapsed repeats.
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_assistant(_tool("Edit", file_path="/a/foo.py",
+                              old_string="a\nb", new_string="a\nB\nC")))   # +3/−2
+    t.ingest(_assistant(_tool("Edit", file_path="/a/bar.py",
+                              old_string="x", new_string="y")))            # +1/−1
+    snap1 = t.snapshot(now=1.0)
+    n1 = int(snap1.live.splitlines()[0].split("`")[1].rstrip("."))         # newest number
+    bar1 = [l for l in snap1.live.splitlines() if "bar.py" in l][0]        # "`2.` ✏️ Editing `bar.py`"
+    t.ingest(_assistant(_tool("Edit", file_path="/a/foo.py",
+                              old_string="c", new_string="d")))            # +1/−1
+    mid = t.snapshot(now=1.5).live.splitlines()         # snapshot BETWEEN the repeat ticks
+    t.ingest(_assistant(_tool("Edit", file_path="/a/foo.py",
+                              old_string="e", new_string="f")))            # +1/−1
+    lines = t.snapshot(now=2.0).live.splitlines()
+    foo = [l for l in lines if "foo.py" in l]
+    assert len(foo) == 1                                # merged: ONE line for foo.py
+    assert "×3" in foo[0] and "(+5/−4)" in foo[0]       # count + accumulated churn
+    assert lines[0] == foo[0]                           # merged line rides newest
+    assert lines[0].startswith("`4.`")                  # 4 real actions, number kept
+    bar = [l for l in lines if "bar.py" in l]
+    assert len(bar) == 1 and "×" not in bar[0]          # other file stays separate, untouched
+    # THE critical bit: removing foo's stale line mid-deque must not renumber
+    # anything else — bar keeps its EXACT line (number included) on every tick.
+    assert bar1 in mid and bar[0] == bar1
+    assert "… and 2 more" in lines[-1]                  # collapsed repeats counted honestly
+    n2 = int(lines[0].split("`")[1].rstrip("."))
+    assert n2 > n1                                      # numbering monotone across snapshots
+
+
+def test_same_basename_edits_never_merge_across_paths():
+    # a/x.py and b/x.py both render "x.py" — value-based line removal must not
+    # merge or drop the WRONG file's line. State is keyed by full path and the
+    # second file's display name is disambiguated (b/x.py), so lines stay unique.
+    t = _ProgressTracker(start=0.0)
+    t.ingest(_assistant(_tool("Edit", file_path="/a/x.py")))
+    t.ingest(_assistant(_tool("Edit", file_path="/b/x.py")))
+    t.ingest(_assistant(_tool("Edit", file_path="/b/x.py")))   # repeat of the SECOND file
+    lines = t.snapshot(now=1.0).live.splitlines()
+    xs = [l for l in lines if "x.py" in l]
+    assert len(xs) == 2                                 # both files still present
+    assert any("b/x.py" in l and "×2" in l for l in xs) # repeat merged on the right file
+    assert any("×" not in l for l in xs)                # /a/x.py's line untouched
+
+
 def test_actions_show_rolling_history_newest_first():
     # All actions so far are shown (under the cap), newest first — not just the
     # current update window.
@@ -597,8 +645,8 @@ def test_reporter_renders_meta_as_context_block():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    # rich_text (banner + Actions title); section (action lines); context (tally).
-    assert kinds == ["rich_text", "section", "context"]
+    # rich_text (banner + Actions title); rich_text (action log, never collapses); context (tally).
+    assert kinds == ["rich_text", "rich_text", "context"]
     assert "not the reply" in _rich_text(blocks[0])         # banner folded into the header
     assert blocks[-1]["elements"][0]["text"] == "🔄 1 file · 2 tools · 5s"
 
@@ -622,10 +670,10 @@ def test_reporter_renders_todos_as_rich_text_never_collapsing():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["rich_text", "section", "context"]  # banner+todos, actions, tally
+    assert kinds == ["rich_text", "rich_text", "context"]  # banner+todos, actions, tally
     assert "not the reply" in _rich_text(blocks[0])       # banner folded into the header
     assert "Todos 1/2" in _rich_text(blocks[0])
-    assert "🔄 working" in blocks[1]["text"]["text"]       # actions stay their own section
+    assert "🔄 working" in _rich_text(blocks[1])           # actions stay their own block
     # Inline styles survive the conversion: the bold header and the `1.` code prefix.
     runs = blocks[0]["elements"][0]["elements"]
     assert any(r.get("style", {}).get("bold") for r in runs)
@@ -644,13 +692,13 @@ def test_reporter_combines_todos_and_subagents_in_one_rich_text_with_blank_line(
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["rich_text", "section", "context"]   # banner+todos+subagents, actions, tally
+    assert kinds == ["rich_text", "rich_text", "context"]   # banner+todos+subagents, actions, tally
     flat = _rich_text(blocks[0])
     assert "not the reply" in flat                         # banner folded into the header
     assert "Todos 1/2" in flat and "Subagents 0/1" in flat
     assert flat.index("Todos") < flat.index("Subagents")  # todos lead
     assert "\n\n" in flat                                  # blank line separates them
-    assert "🔄 working" in blocks[1]["text"]["text"]
+    assert "🔄 working" in _rich_text(blocks[1])
 
 
 def test_reporter_fast_run_keeps_meta_without_posting_status():
@@ -700,7 +748,7 @@ def test_reporter_renders_subagents_as_rich_text():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    assert kinds == ["rich_text", "section", "context"]  # banner+subagents, actions, tally
+    assert kinds == ["rich_text", "rich_text", "context"]  # banner+subagents, actions, tally
     assert "Subagents 0/1" in _rich_text(blocks[0])
 
 
@@ -713,8 +761,8 @@ def test_reporter_renders_files_as_its_own_section():
     )))
     blocks = client.posts[0]["blocks"]
     kinds = [b["type"] for b in blocks]
-    # rich_text (banner + Actions title); section (actions log); section (files); context (tally).
-    assert kinds == ["rich_text", "section", "section", "context"]
+    # rich_text (banner + Actions title); rich_text (actions log); section (files); context (tally).
+    assert kinds == ["rich_text", "rich_text", "section", "context"]
     assert "1 file changed" in blocks[2]["text"]["text"]
 
 

@@ -254,7 +254,10 @@ class TestReloadVerbAndSignal:
                 writer.close()
                 return line
 
-        assert asyncio.run(run()) == b"reloaded 5 channel(s)\n"
+        # RELOAD now also reloads the SECURITY_* allowlist and appends its status
+        # ("; security: enabled=… channels=…"), which varies with the live .env —
+        # so assert the channel-reload prefix rather than the full line.
+        assert asyncio.run(run()).startswith(b"reloaded 5 channel(s)")
 
     def test_sighup_handler_triggers_reload(self, tmp_path):
         from slack_daemon import SlackDaemon
