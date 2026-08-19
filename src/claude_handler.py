@@ -1607,10 +1607,6 @@ class ClaudeHandler:
             "--append-system-prompt", ClaudeHandler._FLOW_B_SYSTEM_PROMPT,
             "--output-format", "stream-json",
             "--verbose",
-            # Pin deep reasoning for every Slack run rather than inheriting the
-            # daemon's ambient CLAUDE_EFFORT. ponytail: hard-coded — bump the one
-            # word (low/medium/high/xhigh/max) if the cost/latency trade shifts.
-            "--effort", "xhigh",
         ]
         if plugin_dir:
             cmd.extend(["--plugin-dir", plugin_dir])
