@@ -50,16 +50,20 @@ def test_fail_open_returns_none():
         assert quota.format_status(bad, _icon) is None
 
 
+def _fresh_cache(monkeypatch, ttl=60.0):
+    monkeypatch.setattr(quota, "_TTL", ttl)
+    monkeypatch.setattr(quota, "_cache", {"at": None, "data": None, "retry_at": None})
+
+
 def test_get_caches_within_ttl(monkeypatch):
     calls = {"n": 0}
 
     def fake_fetch():
         calls["n"] += 1
-        return {"limits": [{"kind": "weekly_all", "percent": calls["n"]}]}
+        return {"limits": [{"kind": "weekly_all", "percent": calls["n"]}]}, None
 
     monkeypatch.setattr(quota, "_fetch", fake_fetch)
-    monkeypatch.setattr(quota, "_TTL", 60.0)
-    monkeypatch.setattr(quota, "_cache", {"at": None, "data": None})
+    _fresh_cache(monkeypatch)
 
     async def run():
         a = await quota.get(1000.0)          # miss → fetch #1
@@ -73,7 +77,32 @@ def test_get_caches_within_ttl(monkeypatch):
     assert c["limits"][0]["percent"] == 2    # refreshed value
 
 
+def test_429_backoff_serves_stale_and_suppresses_fetches(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_fetch():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"limits": [{"kind": "weekly_all", "percent": 42}]}, None  # good
+        return None, 1800.0                                                   # 429, retry 30m
+
+    monkeypatch.setattr(quota, "_fetch", fake_fetch)
+    _fresh_cache(monkeypatch)
+
+    async def run():
+        good = await quota.get(0.0)          # fetch #1 → cache 42%
+        after429 = await quota.get(100.0)    # TTL expired → fetch #2 → 429, backoff to 1900
+        blocked = await quota.get(500.0)     # within backoff → NO fetch, serves stale
+        resumed = await quota.get(2000.0)    # past retry_at → fetch #3
+        return good, after429, blocked, resumed
+
+    good, after429, blocked, resumed = asyncio.run(run())
+    assert calls["n"] == 3                                    # the 500.0 call did NOT fetch
+    assert good["limits"][0]["percent"] == 42
+    assert after429 is good and blocked is good              # stale value kept through 429
+
+
 def test_get_disabled_when_ttl_zero(monkeypatch):
     monkeypatch.setattr(quota, "_TTL", 0.0)
-    monkeypatch.setattr(quota, "_fetch", lambda: {"limits": []})
+    monkeypatch.setattr(quota, "_fetch", lambda: ({"limits": []}, None))
     assert asyncio.run(quota.get(1.0)) is None

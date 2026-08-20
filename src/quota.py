@@ -9,26 +9,34 @@ have to refresh it ourselves.
 Everything fails open: any error (no creds, expired token, network, bad JSON)
 returns the last good value or ``None``, and the caller simply omits the quota
 segment from the status line. Result is cached for ``QUOTA_TTL`` seconds
-(default 60; set 0 to disable the feature) so a run's many status repaints share
-one account-wide request per minute.
+(default 300; set 0 to disable the feature) so a run's many status repaints share
+one account-wide request.
+
+The endpoint rate-limits: hit it too often and it returns HTTP 429 with a
+``Retry-After`` (~30 min). We honor that — a 429 suspends fetches until it passes
+— and poll only every 5 min so we stay well under the limit. Without this the
+cache would keep serving the last good value forever and the meter looks frozen.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
 _ENDPOINT = "https://api.anthropic.com/api/oauth/usage"
 _OAUTH_BETA = "oauth-2025-04-20"
-_TTL = float(os.environ.get("QUOTA_TTL", "60"))   # seconds; ≤0 disables the feature
+_TTL = float(os.environ.get("QUOTA_TTL", "300"))  # seconds; ≤0 disables the feature
 _HTTP_TIMEOUT = 4.0                                # network cap (runs in a worker thread)
+_BACKOFF_FALLBACK = 1800.0                         # 429 with no/bad Retry-After → wait 30 min
 
 _lock = asyncio.Lock()
-# ``at`` is the monotonic time (loop.time()) of the last fetch attempt; ``data``
-# is the last successful payload (kept across a failed refresh).
-_cache: dict = {"at": None, "data": None}
+# ``at``: monotonic time (loop.time()) of the last fetch attempt. ``data``: last
+# successful payload (kept across a failed refresh). ``retry_at``: while set and in
+# the future, we're in 429 backoff and skip fetching.
+_cache: dict = {"at": None, "data": None, "retry_at": None}
 
 
 def _creds_path() -> str:
@@ -44,11 +52,16 @@ def _token() -> "str | None":
         return None
 
 
-def _fetch() -> "dict | None":
-    """Blocking GET of the usage payload (run in a thread). ``None`` on any failure."""
+def _fetch() -> "tuple[dict | None, float | None]":
+    """Blocking GET of the usage payload (run in a thread).
+
+    Returns ``(data, backoff)``: ``(dict, None)`` on success; ``(None, seconds)``
+    when the endpoint rate-limits (HTTP 429, ``seconds`` from ``Retry-After``);
+    ``(None, None)`` on any other failure.
+    """
     token = _token()
     if not token:
-        return None
+        return None, None
     req = urllib.request.Request(
         _ENDPOINT,
         headers={
@@ -60,27 +73,40 @@ def _fetch() -> "dict | None":
     try:
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
             data = json.load(resp)
-        return data if isinstance(data, dict) else None
+        return (data if isinstance(data, dict) else None), None
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            try:
+                return None, float(e.headers.get("Retry-After"))
+            except (TypeError, ValueError):
+                return None, _BACKOFF_FALLBACK
+        return None, None
     except Exception:  # noqa: BLE001 — best-effort; never break the status line
-        return None
+        return None, None
 
 
 async def get(now: float) -> "dict | None":
     """Return the cached usage payload, refreshing when older than ``_TTL``.
 
     *now* is monotonic seconds (pass ``loop.time()``). The fetch runs in a worker
-    thread so the event loop never blocks; on a failed refresh the previous good
-    payload is kept, and the clock is stamped either way to throttle retries.
+    thread so the event loop never blocks. On a failed refresh the previous good
+    payload is kept; on a 429 we back off (skip fetches) until ``Retry-After``.
     """
     if _TTL <= 0:
         return None
     async with _lock:
+        retry_at = _cache["retry_at"]
+        if retry_at is not None and now < retry_at:   # in 429 backoff — serve cache
+            return _cache["data"]
         at = _cache["at"]
         if at is not None and (now - at) < _TTL:
             return _cache["data"]
-        data = await asyncio.to_thread(_fetch)
+        data, backoff = await asyncio.to_thread(_fetch)
         if data is not None:
             _cache["data"] = data
+            _cache["retry_at"] = None
+        elif backoff is not None:
+            _cache["retry_at"] = now + backoff
         _cache["at"] = now
         return _cache["data"]
 
