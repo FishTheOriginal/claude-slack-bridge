@@ -1634,7 +1634,7 @@ class ClaudeHandler:
                     # posted, keep flushing every tick so elapsed/idle stay live.
                     if progress_cb is not None and (flushed_once or tracker.has_content()):
                         try:
-                            tracker._usage = await quota.get(now)  # 60s-cached, fails open
+                            tracker._usage = await quota.get(now)  # 5h/7d only; cached, fails open
                             await progress_cb(tracker.snapshot(now, idle=idle))
                             flushed_once = True
                         except Exception as exc:  # noqa: BLE001 — progress is best-effort
@@ -1687,7 +1687,7 @@ class ClaudeHandler:
             # status message in that case — see _ProgressReporter.__call__).
             if progress_cb is not None:
                 with contextlib.suppress(Exception):
-                    tracker._usage = await quota.get(loop.time())  # 60s-cached, fails open
+                    tracker._usage = await quota.get(loop.time(), final=True)  # + refresh Fable
                     await progress_cb(tracker.snapshot(loop.time(), done=True))
             _mark_finished()
             if thread_ts is not None:

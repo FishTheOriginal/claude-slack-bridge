@@ -1,108 +1,125 @@
-"""Unit tests for src/quota.py — plan-quota formatting + the 60s fetch cache."""
+"""Unit tests for src/quota.py — two-source quota (unified headers + scoped usage)."""
 
 import asyncio
-from datetime import datetime, timezone
 
 import quota
 
-_NOW = datetime(2026, 8, 19, 22, 50, tzinfo=timezone.utc)
+_NOW = 1_000_000.0
 
 
 def _icon(p):
     return f"[{p}]"
 
 
-def test_format_session_weekly_and_active_scoped():
-    data = {"limits": [
-        {"kind": "session", "percent": 17, "is_active": False,
-         "resets_at": "2026-08-20T00:10:00+00:00"},
-        {"kind": "weekly_all", "percent": 52, "is_active": False,
-         "resets_at": "2026-08-24T14:00:00+00:00"},
-        {"kind": "weekly_scoped", "percent": 70, "is_active": True,
-         "scope": {"model": {"id": None, "display_name": "Fable"}}},
+def _snap():
+    return {
+        "windows": [
+            {"label": "5h", "pct": 3, "reset": int(_NOW + 2 * 3600)},
+            {"label": "7d", "pct": 57, "reset": int(_NOW + 4 * 86400)},
+        ],
+        "scoped": {"name": "Fable", "pct": 70},
+    }
+
+
+def test_format_windows_and_scoped():
+    assert quota.format_status(_snap(), _icon, now=_NOW) == \
+        "[3] 5h 3% ⟳2h · [57] 7d 57% ⟳4d · [70] Fable 70%"
+
+
+def test_format_scoped_absent_and_no_reset():
+    snap = {"windows": [{"label": "5h", "pct": 3, "reset": None}], "scoped": None}
+    assert quota.format_status(snap, _icon, now=_NOW) == "[3] 5h 3%"
+
+
+def test_countdown_units_and_fail_open():
+    assert quota._countdown(int(_NOW + 1800), _NOW) == "30m"
+    assert quota._countdown(int(_NOW + 3 * 3600), _NOW) == "3h"
+    assert quota._countdown(int(_NOW + 4 * 86400), _NOW) == "4d"
+    assert quota._countdown(int(_NOW - 5), _NOW) == "now"
+    assert quota._countdown(None, _NOW) == ""
+    for bad in (None, {}, "nope"):
+        assert quota.format_status(bad, _icon, now=_NOW) is None
+
+
+def test_parse_unified_headers():
+    h = {
+        "anthropic-ratelimit-unified-5h-utilization": "0.03",
+        "anthropic-ratelimit-unified-5h-reset": "1787262000",
+        "anthropic-ratelimit-unified-7d-utilization": "0.57",
+        "anthropic-ratelimit-unified-7d-reset": "1787580000",
+    }
+    assert quota._parse_unified(h) == [
+        {"label": "5h", "pct": 3, "reset": 1787262000},
+        {"label": "7d", "pct": 57, "reset": 1787580000},
+    ]
+    assert quota._parse_unified({}) is None
+
+
+def test_parse_scoped_active_only():
+    good = {"limits": [
+        {"kind": "weekly_all", "percent": 57},
+        {"kind": "weekly_scoped", "is_active": False, "percent": 9, "scope": {}},
+        {"kind": "weekly_scoped", "is_active": True, "percent": 70,
+         "scope": {"model": {"display_name": "Fable"}}},
     ]}
-    assert quota.format_status(data, _icon, now=_NOW) == \
-        "[17] 5h 17% ⟳1h · [52] wk 52% ⟳4d · [70] Fable 70%"
-
-
-def test_until_units_and_fail_open():
-    assert quota._until("2026-08-19T23:20:00+00:00", _NOW) == "30m"
-    assert quota._until("2026-08-20T01:50:00+00:00", _NOW) == "3h"
-    assert quota._until("2026-08-23T22:50:00+00:00", _NOW) == "4d"
-    assert quota._until("2026-08-19T22:00:00+00:00", _NOW) == "now"   # already past
-    assert quota._until(None, _NOW) == "" and quota._until("nope", _NOW) == ""
-
-
-def test_inactive_scoped_dropped_and_name_fallback():
-    # inactive scoped bucket is omitted
-    assert quota.format_status(
-        {"limits": [{"kind": "weekly_all", "percent": 3},
-                    {"kind": "weekly_scoped", "percent": 9, "is_active": False}]},
-        _icon) == "[3] wk 3%"
-    # active scoped with no model name falls back to "scoped"
-    assert quota.format_status(
-        {"limits": [{"kind": "weekly_scoped", "percent": 9, "is_active": True, "scope": {}}]},
-        _icon) == "[9] scoped 9%"
-
-
-def test_fail_open_returns_none():
-    for bad in (None, {}, {"limits": None}, {"limits": []}, {"limits": [42]}, "nope"):
-        assert quota.format_status(bad, _icon) is None
+    assert quota._parse_scoped(good) == {"name": "Fable", "pct": 70}
+    assert quota._parse_scoped({"limits": [{"kind": "weekly_all", "percent": 5}]}) is None
+    assert quota._parse_scoped(None) is None
 
 
 def _fresh_cache(monkeypatch, ttl=60.0):
     monkeypatch.setattr(quota, "_TTL", ttl)
-    monkeypatch.setattr(quota, "_cache", {"at": None, "data": None, "retry_at": None})
+    monkeypatch.setattr(quota, "_cache", {
+        "unified_at": None, "unified": None, "unified_retry_at": None,
+        "scoped_at": None, "scoped": None, "scoped_retry_at": None,
+    })
 
 
-def test_get_caches_within_ttl(monkeypatch):
-    calls = {"n": 0}
-
-    def fake_fetch():
-        calls["n"] += 1
-        return {"limits": [{"kind": "weekly_all", "percent": calls["n"]}]}, None
-
-    monkeypatch.setattr(quota, "_fetch", fake_fetch)
+def test_scoped_only_fetched_on_final(monkeypatch):
+    uni = {"n": 0}
+    sco = {"n": 0}
+    monkeypatch.setattr(quota, "_fetch_unified",
+                        lambda: (uni.__setitem__("n", uni["n"] + 1) or ([{"label": "5h", "pct": 1, "reset": None}], None)))
+    monkeypatch.setattr(quota, "_fetch_scoped",
+                        lambda: (sco.__setitem__("n", sco["n"] + 1) or ({"name": "Fable", "pct": 70}, None)))
     _fresh_cache(monkeypatch)
 
     async def run():
-        a = await quota.get(1000.0)          # miss → fetch #1
-        b = await quota.get(1030.0)          # within TTL → cached, no fetch
-        c = await quota.get(1070.0)          # 70s later → miss → fetch #2
-        return a, b, c
+        a = await quota.get(0.0)                 # non-final → unified only
+        b = await quota.get(100.0, final=True)   # TTL passed → unified + scoped
+        return a, b
 
-    a, b, c = asyncio.run(run())
-    assert calls["n"] == 2
-    assert a is b                            # same cached object within TTL
-    assert c["limits"][0]["percent"] == 2    # refreshed value
+    a, b = asyncio.run(run())
+    assert uni["n"] == 2 and sco["n"] == 1       # scoped fetched only on the final call
+    assert a["scoped"] is None                   # not present before final
+    assert b["scoped"] == {"name": "Fable", "pct": 70}
 
 
-def test_429_backoff_serves_stale_and_suppresses_fetches(monkeypatch):
+def test_unified_429_backoff(monkeypatch):
     calls = {"n": 0}
 
-    def fake_fetch():
+    def fake_unified():
         calls["n"] += 1
         if calls["n"] == 1:
-            return {"limits": [{"kind": "weekly_all", "percent": 42}]}, None  # good
-        return None, 1800.0                                                   # 429, retry 30m
+            return [{"label": "5h", "pct": 3, "reset": None}], None
+        return None, 1800.0                      # 429
 
-    monkeypatch.setattr(quota, "_fetch", fake_fetch)
+    monkeypatch.setattr(quota, "_fetch_unified", fake_unified)
+    monkeypatch.setattr(quota, "_fetch_scoped", lambda: (None, None))
     _fresh_cache(monkeypatch)
 
     async def run():
-        good = await quota.get(0.0)          # fetch #1 → cache 42%
-        after429 = await quota.get(100.0)    # TTL expired → fetch #2 → 429, backoff to 1900
-        blocked = await quota.get(500.0)     # within backoff → NO fetch, serves stale
-        resumed = await quota.get(2000.0)    # past retry_at → fetch #3
-        return good, after429, blocked, resumed
+        await quota.get(0.0)                      # fetch #1 ok → cache 3%
+        await quota.get(100.0)                    # TTL passed → fetch #2 → 429, backoff to 1900
+        blocked = await quota.get(500.0)          # within backoff → NO fetch, serves stale
+        await quota.get(2000.0)                    # past retry_at → fetch #3
+        return blocked
 
-    good, after429, blocked, resumed = asyncio.run(run())
-    assert calls["n"] == 3                                    # the 500.0 call did NOT fetch
-    assert good["limits"][0]["percent"] == 42
-    assert after429 is good and blocked is good              # stale value kept through 429
+    blocked = asyncio.run(run())
+    assert calls["n"] == 3                        # the 500.0 call did not fetch
+    assert blocked["windows"][0]["pct"] == 3     # stale value kept through 429
 
 
 def test_get_disabled_when_ttl_zero(monkeypatch):
     monkeypatch.setattr(quota, "_TTL", 0.0)
-    monkeypatch.setattr(quota, "_fetch", lambda: ({"limits": []}, None))
     assert asyncio.run(quota.get(1.0)) is None
