@@ -95,6 +95,25 @@ def test_scoped_only_fetched_on_final(monkeypatch):
     assert b["scoped"] == {"name": "Fable", "pct": 70}
 
 
+def test_scoped_cleared_when_bucket_goes_inactive(monkeypatch):
+    # Regression: Fable hit 100%, then the weekly_scoped bucket went is_active=False.
+    # A successful fetch that parses to None must clear the cache, not freeze the stale %.
+    result = {"v": ({"name": "Fable", "pct": 100}, None)}
+    monkeypatch.setattr(quota, "_fetch_unified", lambda: ([{"label": "5h", "pct": 1, "reset": None}], None))
+    monkeypatch.setattr(quota, "_fetch_scoped", lambda: result["v"])
+    _fresh_cache(monkeypatch)
+
+    async def run():
+        a = await quota.get(0.0, final=True)                 # bucket active → cache 100%
+        result["v"] = (quota._EMPTY, None)                   # server ok, bucket now inactive
+        b = await quota.get(100.0, final=True)               # TTL passed → refetch, clears
+        return a, b
+
+    a, b = asyncio.run(run())
+    assert a["scoped"] == {"name": "Fable", "pct": 100}
+    assert b["scoped"] is None                                # no longer frozen
+
+
 def test_unified_429_backoff(monkeypatch):
     calls = {"n": 0}
 

@@ -35,6 +35,11 @@ _TTL = float(os.environ.get("QUOTA_TTL", "300"))  # seconds; ≤0 disables the f
 _HTTP_TIMEOUT = 4.0                                # network cap (runs in a worker thread)
 _BACKOFF_FALLBACK = 1800.0                         # 429 with no/bad Retry-After → wait 30 min
 
+# A fetch that reached the server but found nothing (no unified headers, or no
+# active model-scoped bucket) returns this — distinct from ``None`` (fetch failed),
+# so ``get`` clears the stale value instead of serving it forever.
+_EMPTY = object()
+
 _lock = asyncio.Lock()
 # ``*_at``: monotonic time (loop.time()) of last attempt. ``*_retry_at``: while set
 # and in the future, that source is in 429 backoff and is skipped. ``unified`` is a
@@ -96,7 +101,8 @@ def _parse_unified(h) -> "list | None":
 def _fetch_unified() -> "tuple[list | None, float | None]":
     """Minimal /v1/messages probe; read 5h/7d from its headers (~1 output token).
 
-    Returns ``(windows, backoff)``: ``(list, None)`` ok; ``(None, seconds)`` on 429;
+    Returns ``(windows, backoff)``: ``(list, None)`` ok; ``(_EMPTY, None)`` when the
+    fetch succeeded but no windows were present; ``(None, seconds)`` on 429;
     ``(None, None)`` on any other failure.
     """
     token = _token()
@@ -109,7 +115,7 @@ def _fetch_unified() -> "tuple[list | None, float | None]":
     req = urllib.request.Request(_MESSAGES_ENDPOINT, data=body, headers=_headers(token))
     try:
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
-            return _parse_unified(resp.headers), None
+            return _parse_unified(resp.headers) or _EMPTY, None
     except urllib.error.HTTPError as e:
         return (None, _retry_after(e)) if e.code == 429 else (None, None)
     except Exception:  # noqa: BLE001 — best-effort; never break the status line
@@ -128,14 +134,15 @@ def _parse_scoped(data) -> "dict | None":
 
 
 def _fetch_scoped() -> "tuple[dict | None, float | None]":
-    """GET /api/oauth/usage for the model-scoped bucket. Same return shape as _fetch_unified."""
+    """GET /api/oauth/usage for the model-scoped bucket. Same return shape as _fetch_unified
+    (``_EMPTY`` when the bucket is gone/inactive, so a stale value is cleared, not frozen)."""
     token = _token()
     if not token:
         return None, None
     req = urllib.request.Request(_USAGE_ENDPOINT, headers=_headers(token))
     try:
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
-            return _parse_scoped(json.load(resp)), None
+            return _parse_scoped(json.load(resp)) or _EMPTY, None
     except urllib.error.HTTPError as e:
         return (None, _retry_after(e)) if e.code == 429 else (None, None)
     except Exception:  # noqa: BLE001
@@ -156,16 +163,18 @@ async def get(now: float, *, final: bool = False) -> "dict | None":
         if _cache["unified_retry_at"] is None or now >= _cache["unified_retry_at"]:
             if _cache["unified_at"] is None or (now - _cache["unified_at"]) >= _TTL:
                 data, backoff = await asyncio.to_thread(_fetch_unified)
-                if data is not None:
-                    _cache["unified"], _cache["unified_retry_at"] = data, None
+                if data is not None:                      # definitive answer (windows or _EMPTY)
+                    _cache["unified"] = None if data is _EMPTY else data
+                    _cache["unified_retry_at"] = None
                 elif backoff is not None:
                     _cache["unified_retry_at"] = now + backoff
                 _cache["unified_at"] = now
         if final and (_cache["scoped_retry_at"] is None or now >= _cache["scoped_retry_at"]):
             if _cache["scoped_at"] is None or (now - _cache["scoped_at"]) >= _TTL:
                 data, backoff = await asyncio.to_thread(_fetch_scoped)
-                if data is not None:
-                    _cache["scoped"], _cache["scoped_retry_at"] = data, None
+                if data is not None:                      # definitive answer (bucket or _EMPTY)
+                    _cache["scoped"] = None if data is _EMPTY else data
+                    _cache["scoped_retry_at"] = None
                 elif backoff is not None:
                     _cache["scoped_retry_at"] = now + backoff
                 _cache["scoped_at"] = now
