@@ -2191,6 +2191,7 @@ class ClaudeHandler:
             "--append-system-prompt", system_prompt,
             "--output-format", "stream-json",
             "--verbose",
+            "--disallowed-tools", "mcp__claude_ai_Slack__*",
         ]
         if model:
             cmd.extend(["--model", model])
