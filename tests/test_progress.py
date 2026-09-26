@@ -338,14 +338,14 @@ def test_tracker_counts_compactions():
 def test_tracker_cost_estimate_format():
     # ≥ $1 → one decimal; < $1 → two decimals.
     big = _ProgressTracker(start=0.0)
-    big.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
+    big.ingest({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {
         "input_tokens": 1000, "output_tokens": 100, "cache_read_input_tokens": 6_700_000}, "content": []}})
-    assert "($3.4)" in big.snapshot(now=1.0).meta
+    assert "($2.7)" in big.snapshot(now=1.0).meta
 
     small = _ProgressTracker(start=0.0)
-    small.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
+    small.ingest({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {
         "input_tokens": 12000, "output_tokens": 4200, "cache_read_input_tokens": 368000}, "content": []}})
-    assert "($0.35)" in small.snapshot(now=1.0).meta
+    assert "($0.28)" in small.snapshot(now=1.0).meta
 
 
 _ONE_RUN = {"input_tokens": 1000, "output_tokens": 100, "cache_read_input_tokens": 6_700_000}
@@ -354,17 +354,17 @@ _ONE_RUN = {"input_tokens": 1000, "output_tokens": 100, "cache_read_input_tokens
 def _cost_run(prior=0.0):
     t = _ProgressTracker(start=0.0, prior_cost=prior)
     t.ingest({"type": "assistant", "message": {
-        "model": "claude-opus-4-8", "usage": dict(_ONE_RUN), "content": []}})
+        "model": "claude-opus-5-5", "usage": dict(_ONE_RUN), "content": []}})
     return t
 
 
 def test_tracker_cost_shows_msg_and_thread_total():
     # First message in a thread: no prior spend -> a single figure, no "total".
     m = _cost_run().snapshot(now=1.0).meta
-    assert "($3.4)" in m and "total" not in m
+    assert "($2.7)" in m and "total" not in m
     # A later message surfaces both this message's cost and the running thread total.
     m2 = _cost_run(prior=6.0).snapshot(now=1.0).meta
-    assert "$3.4 msg" in m2 and "$9.4 total" in m2   # 6.0 + 3.44… -> $9.4
+    assert "$2.7 msg" in m2 and "$8.7 total" in m2   # 6.0 + 2.69… -> $8.7
 
 
 def test_tracker_thread_total_sums_unrounded_not_rounded_dollars():
