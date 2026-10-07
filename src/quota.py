@@ -36,7 +36,7 @@ _HTTP_TIMEOUT = 4.0                                # network cap (runs in a work
 _BACKOFF_FALLBACK = 1800.0                         # 429 with no/bad Retry-After → wait 30 min
 
 # A fetch that reached the server but found nothing (no unified headers, or no
-# active model-scoped bucket) returns this — distinct from ``None`` (fetch failed),
+# model-scoped bucket) returns this — distinct from ``None`` (fetch failed),
 # so ``get`` clears the stale value instead of serving it forever.
 _EMPTY = object()
 
@@ -123,19 +123,24 @@ def _fetch_unified() -> "tuple[list | None, float | None]":
 
 
 def _parse_scoped(data) -> "dict | None":
-    """Active model-scoped weekly bucket (e.g. Fable) from a usage payload."""
+    """Model-scoped weekly bucket (e.g. Fable) from a usage payload; highest % if several.
+
+    ``is_active`` is ignored: it only flags the limit that's currently binding, so a
+    Fable bucket below the overall weekly % reads inactive yet is still real."""
     if not isinstance(data, dict):
         return None
-    for lim in data.get("limits") or []:
-        if isinstance(lim, dict) and lim.get("kind") == "weekly_scoped" and lim.get("is_active"):
-            name = (((lim.get("scope") or {}).get("model") or {}).get("display_name")) or "scoped"
-            return {"name": name, "pct": round(lim.get("percent") or 0)}
-    return None
+    scoped = [l for l in data.get("limits") or []
+              if isinstance(l, dict) and l.get("kind") == "weekly_scoped"]
+    if not scoped:
+        return None
+    lim = max(scoped, key=lambda l: l.get("percent") or 0)
+    name = (((lim.get("scope") or {}).get("model") or {}).get("display_name")) or "scoped"
+    return {"name": name, "pct": round(lim.get("percent") or 0)}
 
 
 def _fetch_scoped() -> "tuple[dict | None, float | None]":
     """GET /api/oauth/usage for the model-scoped bucket. Same return shape as _fetch_unified
-    (``_EMPTY`` when the bucket is gone/inactive, so a stale value is cleared, not frozen)."""
+    (``_EMPTY`` when the bucket is gone, so a stale value is cleared, not frozen)."""
     token = _token()
     if not token:
         return None, None

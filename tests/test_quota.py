@@ -55,7 +55,7 @@ def test_parse_unified_headers():
     assert quota._parse_unified({}) is None
 
 
-def test_parse_scoped_active_only():
+def test_parse_scoped():
     good = {"limits": [
         {"kind": "weekly_all", "percent": 57},
         {"kind": "weekly_scoped", "is_active": False, "percent": 9, "scope": {}},
@@ -63,6 +63,12 @@ def test_parse_scoped_active_only():
          "scope": {"model": {"display_name": "Fable"}}},
     ]}
     assert quota._parse_scoped(good) == {"name": "Fable", "pct": 70}
+    # Regression: Fable below the overall weekly % reads is_active=False — still shown.
+    assert quota._parse_scoped({"limits": [
+        {"kind": "weekly_all", "percent": 25, "is_active": True},
+        {"kind": "weekly_scoped", "is_active": False, "percent": 23,
+         "scope": {"model": {"display_name": "Fable"}}},
+    ]}) == {"name": "Fable", "pct": 23}
     assert quota._parse_scoped({"limits": [{"kind": "weekly_all", "percent": 5}]}) is None
     assert quota._parse_scoped(None) is None
 
@@ -95,8 +101,8 @@ def test_scoped_only_fetched_on_final(monkeypatch):
     assert b["scoped"] == {"name": "Fable", "pct": 70}
 
 
-def test_scoped_cleared_when_bucket_goes_inactive(monkeypatch):
-    # Regression: Fable hit 100%, then the weekly_scoped bucket went is_active=False.
+def test_scoped_cleared_when_bucket_disappears(monkeypatch):
+    # Regression: Fable hit 100%, then the weekly_scoped bucket disappeared.
     # A successful fetch that parses to None must clear the cache, not freeze the stale %.
     result = {"v": ({"name": "Fable", "pct": 100}, None)}
     monkeypatch.setattr(quota, "_fetch_unified", lambda: ([{"label": "5h", "pct": 1, "reset": None}], None))
@@ -105,7 +111,7 @@ def test_scoped_cleared_when_bucket_goes_inactive(monkeypatch):
 
     async def run():
         a = await quota.get(0.0, final=True)                 # bucket active → cache 100%
-        result["v"] = (quota._EMPTY, None)                   # server ok, bucket now inactive
+        result["v"] = (quota._EMPTY, None)                   # server ok, bucket gone
         b = await quota.get(100.0, final=True)               # TTL passed → refetch, clears
         return a, b
 
