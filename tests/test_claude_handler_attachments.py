@@ -109,3 +109,12 @@ class TestSystemPromptDocumentsMarker:
         assert "@@attach" in prompt
         # Marker must be described as one absolute path per line.
         assert "absolute path" in prompt.lower()
+
+    def test_flow_b_prompt_explains_diff_display(self):
+        from claude_handler import _DIFF_PNG_TOOL
+
+        prompt = ClaudeHandler._FLOW_B_SYSTEM_PROMPT
+        assert "```diff" in prompt
+        # Phone-version renderer is named by an absolute path that exists.
+        assert str(_DIFF_PNG_TOOL) in prompt
+        assert _DIFF_PNG_TOOL.is_absolute() and _DIFF_PNG_TOOL.is_file()

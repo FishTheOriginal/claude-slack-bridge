@@ -542,6 +542,8 @@ _TODO_ICON = {"completed": "✅", "in_progress": "🔄", "pending": "⬜"}
 # they can be updated without a code change; the built-in map below is the
 # fallback when the file is missing or malformed.
 _MODEL_CONTEXT_CONFIG = Path(__file__).parent.parent / "model_context.json"
+# Renders a diff as colored PNGs — the "phone version" offered in the Slack prompt.
+_DIFF_PNG_TOOL = Path(__file__).resolve().parent.parent / "tools" / "diff_png.py"
 _BUILTIN_MODEL_CONTEXT = {
     "haiku": 200_000,
     "fable": 1_000_000,
@@ -1593,7 +1595,17 @@ class ClaudeHandler:
         "the form '@@attach <absolute path>' (one such line per file, the path "
         "must be an absolute path that exists on disk); the bridge uploads each "
         "file to the Slack thread and removes the marker line from your reply, "
-        "so write any accompanying explanation as normal text on other lines."
+        "so write any accompanying explanation as normal text on other lines. "
+        "To show the user code or text changes (a diff, old vs new, "
+        "before/after), put them in a fenced code block tagged diff (```diff): "
+        "one block per file with its path in bold above it, '-' for old lines, "
+        "'+' for new lines, a leading space for 1-3 unchanged context lines, "
+        "only the changed parts. Slack desktop colors that block but phones "
+        "don't; after a big diff you may offer a phone version in one short "
+        "line, and only when the user asks for it, write the unified diff to "
+        f"a file and run `python3 {_DIFF_PNG_TOOL} <diff file> <out prefix>` — "
+        "it prints one PNG path per line (one GitHub-style colored image per "
+        "changed file); send each with an @@attach line."
     )
 
     @staticmethod
