@@ -257,6 +257,10 @@ _SWITCH_FAILED = "Couldn't run on {model}, so the switch was undone; this thread
 _RERUN_FAILED = "The model pick is saved, but the run after it failed; please send the message again."
 _SWITCH_NOTE = "\n\n[Bridge: the model pick is saved; this session runs on {model}. Now answer the message above.]"
 
+# Prepended to a reply produced by the scrape fallback, so the user knows the
+# thread's session was replaced and only the Slack messages carried over.
+_NEW_SESSION_NOTE = "⚠️ New session: I couldn't resume the earlier one, so I only have this thread's messages, not my earlier work.\n\n"
+
 
 def _jsonl_path(cwd: str | None, session_id: str) -> Path:
     """Local JSONL path for a Claude session.
@@ -1473,6 +1477,8 @@ class ClaudeHandler:
             thread_ts, session_id=new_id, cwd=project_dir, plugin_dir=plugin_dir,
             path=self._store_path,
         )
+        if not _is_run_failure(reply) and reply not in (_TIMEOUT_REPLY, _INTERRUPTED_REPLY):
+            reply = _NEW_SESSION_NOTE + reply
         return reply
 
     def _effective_model(self, thread_ts: str, channel: str) -> str | None:
