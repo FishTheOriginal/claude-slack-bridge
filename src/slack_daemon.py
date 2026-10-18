@@ -88,6 +88,12 @@ class SlackDaemon:
         raw_files: list[dict] = event.get("files") or []
         event_ts: str = event.get("ts", "")
 
+        if thread_ts:
+            # A thread reply needs no mention; drop a leading one (and spaces) so
+            # "@bot /cmd …" or " /cmd …" (Slack blocks a bare "/cmd") reaches
+            # Claude Code as a real /command.
+            text = text.lstrip().removeprefix(f"<@{self._bot_user_id}>").lstrip()
+
         # Case 1: Threaded reply WITH a pending MCP session — forward to session.
         if thread_ts:
             async with self._lock:
