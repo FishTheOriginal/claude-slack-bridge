@@ -60,6 +60,38 @@ def make_daemon(monkeypatch) -> SlackDaemon:
     return SlackDaemon(bot_token="xoxb-test", app_token="xapp-test")
 
 
+class TestThreadReplyMention:
+    """A leading bot mention is dropped from thread replies so '/cmd' lands first."""
+
+    def _reply_text(self, monkeypatch, text):
+        d = make_daemon(monkeypatch)
+        d._bot_user_id = "U_bot"
+        monkeypatch.setattr(d._access_control, "is_allowed", lambda **k: True)
+        seen = []
+
+        async def fake_reply(channel, thread_ts, text, event_ts, raw_files):
+            seen.append(text)
+
+        monkeypatch.setattr(d, "_handle_claude_thread_reply", fake_reply)
+
+        async def run():
+            await d._handle_slack_message(
+                {"user": "U_human", "channel": "C1", "thread_ts": "100.1", "ts": "200.9", "text": text}
+            )
+            await asyncio.sleep(0)  # let the created reply task run
+
+        asyncio.run(run())
+        return seen[0]
+
+    def test_strips_leading_mention_and_spaces(self, monkeypatch):
+        assert self._reply_text(monkeypatch, "<@U_bot> /bias is it worth it?") == "/bias is it worth it?"
+        assert self._reply_text(monkeypatch, " /bias is it worth it?") == "/bias is it worth it?"
+
+    def test_keeps_other_and_mid_message_mentions(self, monkeypatch):
+        assert self._reply_text(monkeypatch, "<@U_dana> look") == "<@U_dana> look"
+        assert self._reply_text(monkeypatch, "ask <@U_bot> about it") == "ask <@U_bot> about it"
+
+
 class TestTriggerMap:
     def test_trigger_to_thread_map_exists(self, monkeypatch):
         d = make_daemon(monkeypatch)
