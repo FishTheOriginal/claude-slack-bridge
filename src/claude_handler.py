@@ -25,7 +25,10 @@ When ``worktrees`` is a ``{label: path}`` map, users can route a top-level
 Slack message to a specific worktree by prefixing the message with
 ``[label]`` (e.g. ``@Bot [feature-x] refactor session.py``). The label
 prefix is stripped before the prompt is sent to Claude. Replies inside the
-resulting thread stay in that worktree without re-tagging.
+resulting thread stay in that worktree without re-tagging. A ``[level]`` tag
+(``[low]`` … ``[max]``) sets the reasoning effort of that one message, alone or
+next to a label in either order (``[feature-x] [max] …``); thread replies take
+the effort tag only.
 """
 
 import asyncio
@@ -127,10 +130,11 @@ ProgressCb = Callable[["_Progress"], Awaitable[None]]
 STREAM_BUFFER_LIMIT = 100 * 1024 * 1024  # 100 MB
 PROJECTS_CONFIG = Path(__file__).parent.parent / "projects.json"
 
-# Allow Slack's leading bold/italic/strike markers (``*``, ``_``, ``~``)
-# before the tag — Slack delivers ``*[label] msg*`` when the user bolds
-# the whole line.
-_WORKTREE_TAG_RE = re.compile(r"^[\s*_~]*\[([^\]]+)\]\s*")
+# A leading ``[tag]`` (worktree label or one-off effort level). Allow Slack's
+# leading bold/italic/strike markers (``*``, ``_``, ``~``) — Slack delivers
+# ``*[label] msg*`` when the user bolds the whole line — and ``<@U…>`` mentions
+# (a thread reply keeps the bot mention in its text).
+_LEADING_TAG_RE = re.compile(r"^(?:\s|[*_~]|<@[^>\s]+>)*\[([^\]]+)\]\s*")
 # Labels become directory names; restrict to a safe alphabet to block
 # path-traversal attempts like ``[../etc]``.
 _SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -285,22 +289,30 @@ def _jsonl_path(cwd: str | None, session_id: str) -> Path:
     return Path.home() / ".claude" / "projects" / encoded / f"{session_id}.jsonl"
 
 
-def _parse_worktree_tag(text: str) -> tuple[str | None, str]:
-    """Strip a leading ``[label]`` tag from *text*.
+def _parse_leading_tags(text: str, *, labels: bool = True) -> tuple[str | None, str | None, str]:
+    """Strip up to two leading ``[tag]``s: an effort level and/or a worktree label.
 
-    Returns ``(label, remaining_text)``. ``label`` is ``None`` when no tag
-    is present or when the label contains unsafe characters. The label is
-    what users type in Slack to route a Flow-B message to a specific
-    worktree (e.g. ``[claude-slack-test] hi``).
+    Leading whitespace, Slack formatting markers and ``<@U…>`` mentions are
+    skipped (and dropped with the tag). An effort word (any case) is always the
+    one-off effort, never a label. With ``labels=False`` (thread replies) a
+    non-effort tag stops parsing and stays in the text.
     """
-    match = _WORKTREE_TAG_RE.match(text)
-    if not match:
-        return None, text
-    label = match.group(1).strip()
-    if not _SAFE_LABEL_RE.match(label):
-        return None, text
-    remaining = text[match.end() :]
-    return label, remaining
+    label = effort = None
+    for _ in range(2):
+        m = _LEADING_TAG_RE.match(text)
+        if not m:
+            break
+        tag = m.group(1).strip()
+        if _EFFORT_NAME_RE.match(tag.lower()):
+            if effort is not None:
+                break
+            effort = tag.lower()
+        elif labels and label is None and _SAFE_LABEL_RE.match(tag):
+            label = tag
+        else:
+            break
+        text = text[m.end():]
+    return label, effort, text
 
 
 def _parse_pick_markers(reply: str) -> tuple[str, list[tuple[str, str, str]]]:
@@ -1452,7 +1464,7 @@ class ClaudeHandler:
         progress_cb: ProgressCb | None = None,
     ) -> str:
         """Handle a new top-level Slack message (start a new Claude session)."""
-        label, text = _parse_worktree_tag(text)
+        label, once, text = _parse_leading_tags(text)
         project_dir, plugin_dir = self._get_project_config(channel, label)
 
         session_id = str(uuid.uuid4())
@@ -1469,6 +1481,7 @@ class ClaudeHandler:
         return await self._run_session(
             prompt, session_id=session_id, resume=False, plugin_dir=plugin_dir,
             cwd=project_dir, thread_ts=message_ts, channel=channel, progress_cb=progress_cb,
+            effort_once=once,
         )
 
     async def handle_thread_reply(
@@ -1485,10 +1498,11 @@ class ClaudeHandler:
           2. session_id present but jsonl missing      -> scrape fallback.
           3. no session_id                             -> scrape fallback.
         """
+        _, once, text = _parse_leading_tags(text, labels=False)
         session_id = self._sessions.get(thread_ts)
         # Thread inherits the worktree chosen at start; re-tagging mid-thread
-        # would be confusing, so we don't re-parse here. Falls back to default
-        # config only if the thread state was lost (container restart).
+        # would be confusing, so only a one-off [level] tag is parsed here. Falls
+        # back to default config only if the thread state was lost (container restart).
         project_dir, plugin_dir = self._thread_config.get(thread_ts) or self._get_project_config(channel)
 
         # Self-heal a stale cache: if the thread's dir has gone missing (e.g. a
@@ -1514,6 +1528,7 @@ class ClaudeHandler:
             reply = await self._run_session(
                 prompt, session_id=session_id, resume=True, plugin_dir=plugin_dir,
                 cwd=project_dir, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
+                effort_once=once,
             )
             if not _is_run_failure(reply):
                 return reply
@@ -1521,6 +1536,7 @@ class ClaudeHandler:
             reply = await self._run_session(
                 prompt, session_id=session_id, resume=True, plugin_dir=plugin_dir,
                 cwd=project_dir, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
+                effort_once=once,
             )
             if _is_run_failure(reply):
                 logger.warning("Resume of %s failed twice; keeping the session.", session_id)
@@ -1533,12 +1549,14 @@ class ClaudeHandler:
 
         return await self._scrape_and_run(
             channel, thread_ts, project_dir, plugin_dir, files, progress_cb=progress_cb,
+            effort_once=once,
         )
 
     async def _scrape_and_run(
         self, channel: str, thread_ts: str, project_dir: str | None, plugin_dir: str | None,
         files: list[tuple[str, str]] | None = None,
         progress_cb: ProgressCb | None = None,
+        effort_once: str | None = None,
     ) -> str:
         """Last-resort fallback: replay scraped thread history under a NEW session.
 
@@ -1551,6 +1569,7 @@ class ClaudeHandler:
         reply = await self._run_session(
             prompt, session_id=new_id, resume=False, plugin_dir=plugin_dir,
             cwd=project_dir, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
+            effort_once=effort_once,
         )
         if _is_run_failure(reply):
             return reply  # the new session never ran; don't swap it in

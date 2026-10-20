@@ -9,6 +9,7 @@ import claude_handler
 import session_store
 from claude_handler import (
     ClaudeHandler, _BUILTIN_MODEL_EFFORT, _EFFORT_NAME_RE, _model_effort_default,
+    _parse_leading_tags,
 )
 from test_model_switch import (  # noqa: F401  (env is a fixture)
     FakeSlack, SpyHandler, env, make, model_flag, system_prompt, with_thread,
@@ -296,3 +297,69 @@ class TestEffortPickThatCannotRun:
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "use high for this thread"))
         assert reply == "The pick is saved, but the run after it failed; please send the message again.\n" + FAIL
         assert h._thread_effort["T1"] == "high"
+
+
+class TestParseLeadingTags:
+    @pytest.mark.parametrize("text, expected", [
+        ("[hotfix] fix it", ("hotfix", None, "fix it")),
+        ("[max] fix it", (None, "max", "fix it")),
+        ("[hotfix] [max] fix it", ("hotfix", "max", "fix it")),
+        ("[max] [hotfix] fix it", ("hotfix", "max", "fix it")),
+        ("[XHigh] go", (None, "xhigh", "go")),
+        ("<@U0123ABC> <@U9|bob>  [xhigh] go", (None, "xhigh", "go")),
+        ("*[max]* go", (None, "max", "* go")),
+        ("fix [max] it", (None, None, "fix [max] it")),
+        ("[max] [xhigh] go", (None, "max", "[xhigh] go")),
+        ("[a] [b] go", ("a", None, "[b] go")),
+        ("[../etc] go", (None, None, "[../etc] go")),
+        ("plain", (None, None, "plain")),
+    ])
+    def test_top_level(self, text, expected):
+        assert _parse_leading_tags(text) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("[max] go", (None, "max", "go")),
+        ("<@U0123ABC> [low] go", (None, "low", "go")),
+        ("[hotfix] [max] go", (None, None, "[hotfix] [max] go")),
+    ])
+    def test_thread_reply_takes_effort_only(self, text, expected):
+        assert _parse_leading_tags(text, labels=False) == expected
+
+
+class TestOneOffTag:
+    def test_top_level_tag_sets_effort_for_that_run_only(self, tmp_path, env):
+        h = make(tmp_path, env, replies=["ok", "ok2"])
+        asyncio.run(h.handle_message("C1", "T1", "[max] think hard"))
+        assert effort_flag(h.runs[0]["cmd"]) == "max"
+        assert h.runs[0]["prompt"] == "think hard"
+        assert "T1" not in h._thread_effort
+        with_thread(h, tmp_path)
+        asyncio.run(h.handle_thread_reply("C1", "T1", "and now?"))
+        assert effort_flag(h.runs[1]["cmd"]) == "high"        # back to the default
+
+    def test_tag_and_worktree_label_together_in_either_order(self, tmp_path, env):
+        wt = tmp_path / "hotfix"            # a sibling of the channel's checkout
+        wt.mkdir()
+        (wt / ".git").write_text("gitdir: elsewhere")
+        (tmp_path / "main").mkdir()
+        h = make(tmp_path, env, replies=["ok", "ok"], mapping={"C1": str(tmp_path / "main")})
+        asyncio.run(h.handle_message("C1", "T1", "[hotfix] [xhigh] fix it"))
+        asyncio.run(h.handle_message("C1", "T2", "[xhigh] [hotfix] fix it"))
+        for ts, run in (("T1", h.runs[0]), ("T2", h.runs[1])):
+            assert h._thread_config[ts] == (str(wt), None)
+            assert effort_flag(run["cmd"]) == "xhigh" and run["prompt"] == "fix it"
+
+    def test_thread_reply_tag_beats_thread_pick_and_survives_retry_and_scrape(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=[FAIL, FAIL, "scraped"]), tmp_path)
+        h._thread_effort["T1"] = "low"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "<@UBOT> [max] go")) == "scraped"
+        assert [effort_flag(r["cmd"]) for r in h.runs] == ["max", "max", "max"]
+        assert h.runs[2]["prompt"].startswith("The following is a Slack conversation")  # scrape path
+        assert h._thread_effort["T1"] == "low"
+
+    def test_tag_applies_to_the_rerun_after_a_pick(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@effort thread high", "ok"]), tmp_path)
+        asyncio.run(h.handle_thread_reply("C1", "T1", "[max] use high for this thread, then go"))
+        assert [effort_flag(r["cmd"]) for r in h.runs] == ["max", "max"]
+        assert h._thread_effort["T1"] == "high"
+        assert h.runs[1]["prompt"].startswith("use high for this thread, then go")
