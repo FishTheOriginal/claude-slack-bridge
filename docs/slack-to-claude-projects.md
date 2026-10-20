@@ -2,6 +2,8 @@
 
 Tag the bot directly in Slack to drive a Claude session inside a specific project. The daemon picks the project (and optionally a worktree) based on the channel and an optional `[label]` prefix.
 
+> Day-to-day usage (mention rule, picks, tags, stop, status, files) is in the one-page [Slack guide](slack-guide.md); this page is the operator reference.
+
 ---
 
 ## How it works
@@ -150,6 +152,8 @@ Ask the bot, in a new message or a thread reply:
 ```
 
 Claude answers with a marker line (`@@effort thread <level>` or `@@effort channel <level>`, with `default` in place of the level to clear a pick). The bridge records the pick, removes the line from the reply and re-runs your message with the pick in place. A thread pick is stored with the thread and survives a restart. A channel pick is written to the channel's `projects.json` entry as `"effort"` (see above) and applies to every thread without its own pick.
+
+The message that asks must @-mention the bot — a top-level message always does, a thread reply only when you include it. Markers in a reply without the mention are removed and not applied, and the reply ends with `To change the model or effort, @-mention me in the message.` The same rule covers model picks. Every recorded pick is confirmed by one bridge-written line at the end of the reply, e.g. `🎚️ Effort for this thread: xhigh (was high) — say "back to the default effort" to undo.`; a cleared pick names what it falls back to.
 
 Each run takes the first of these that is set:
 

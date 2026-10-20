@@ -683,6 +683,9 @@ _TODO_ICON = {"completed": "✅", "in_progress": "🔄", "pending": "⬜"}
 _MODEL_CONTEXT_CONFIG = Path(__file__).parent.parent / "model_context.json"
 # Renders a diff as colored PNGs — the "phone version" offered in the Slack prompt.
 _DIFF_PNG_TOOL = Path(__file__).resolve().parent.parent / "tools" / "diff_png.py"
+# The Slack user guide; the prompt tells Claude to read it (not inlined) when
+# asked how to use the bot.
+_SLACK_GUIDE = Path(__file__).resolve().parent.parent / "docs" / "slack-guide.md"
 _BUILTIN_MODEL_CONTEXT = {
     "haiku": 200_000,
     "fable": 1_000_000,
