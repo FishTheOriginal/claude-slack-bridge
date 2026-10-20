@@ -10,7 +10,7 @@ import claude_handler
 import session_store
 from claude_handler import (
     ClaudeHandler, _MODEL_NAME_RE, _ProgressTracker, _model_context, _model_window,
-    _parse_model_markers,
+    _parse_pick_markers,
 )
 
 
@@ -71,23 +71,31 @@ def system_prompt(cmd):
     return cmd[cmd.index("--append-system-prompt") + 1]
 
 
-class TestParseModelMarkers:
+class TestParsePickMarkers:
     def test_strips_marker_lines_and_lowercases(self):
-        text, picks = _parse_model_markers("Switching now.\n@@model Thread Fable\nBye.")
+        text, picks = _parse_pick_markers("Switching now.\n@@model Thread Fable\nBye.")
         assert text == "Switching now.\nBye."
-        assert picks == [("thread", "fable")]
+        assert picks == [("model", "thread", "fable")]
 
     def test_channel_default_and_backticked_marker(self):
-        text, picks = _parse_model_markers("`@@model channel default`")
+        text, picks = _parse_pick_markers("`@@model channel default`")
         assert text == ""
-        assert picks == [("channel", "default")]
+        assert picks == [("model", "channel", "default")]
 
     def test_no_marker_is_untouched(self):
-        assert _parse_model_markers("plain reply") == ("plain reply", [])
+        assert _parse_pick_markers("plain reply") == ("plain reply", [])
 
     def test_inline_mention_is_not_a_marker(self):
-        text, picks = _parse_model_markers("say @@model thread fable to switch")
+        text, picks = _parse_pick_markers("say @@model thread fable to switch")
         assert picks == [] and text.startswith("say @@model")
+
+    def test_effort_and_model_markers_in_order(self):
+        text, picks = _parse_pick_markers("@@effort thread XHIGH\n`@@model channel opus`\nok")
+        assert text == "ok"
+        assert picks == [("effort", "thread", "xhigh"), ("model", "channel", "opus")]
+
+    def test_unknown_kind_is_text(self):
+        assert _parse_pick_markers("@@speed thread fast") == ("@@speed thread fast", [])
 
 
 @pytest.mark.parametrize("name", [
@@ -149,6 +157,7 @@ class TestEffectiveModel:
     def test_resolved_config_carries_model_and_key(self, tmp_path, env):
         h = make(tmp_path, env, replies=[], mapping={"C1": str(tmp_path)})
         assert h._channel_id_to_project["C1"]["model"] is None
+        assert h._channel_id_to_project["C1"]["effort"] is None
         assert h._channel_id_to_project["C1"]["key"] == "C1"
 
     @pytest.mark.parametrize("bad", ["Fable5", "gpt-4", 5, ["opus"]])
@@ -304,7 +313,7 @@ class TestRefusals:
     def test_channel_pick_without_projects_entry_notes_user(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model channel fable\nDone."]), tmp_path)  # no mapping
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
-        assert reply == "Done.\nThis channel has no projects.json entry, so it can't hold a default model."
+        assert reply == "Done.\nThis channel has no projects.json entry, so it can't hold a default model or effort."
         assert len(h.runs) == 1
 
 

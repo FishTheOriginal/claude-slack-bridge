@@ -14,10 +14,12 @@ the channel to a project path and runs ``claude -p`` from that directory so
 Claude sees the project's CLAUDE.md and codebase.
 
 Each entry in ``projects.json`` can be a plain path string (legacy) or a dict
-with ``path`` and optional ``plugin_dir`` / ``worktrees`` / ``model`` fields.
+with ``path`` and optional ``plugin_dir`` / ``worktrees`` / ``model`` / ``effort`` fields.
 When ``plugin_dir`` is set, ``--plugin-dir <dir>`` is prepended to the
 ``claude -p`` invocation so project-specific skills are loaded automatically.
 ``model`` is the channel's default ``--model`` (a thread's own pick wins).
+``effort`` is the channel's default reasoning effort (a thread's own pick wins;
+``max`` is thread/message-only).
 
 When ``worktrees`` is a ``{label: path}`` map, users can route a top-level
 Slack message to a specific worktree by prefixing the message with
@@ -132,9 +134,10 @@ _WORKTREE_TAG_RE = re.compile(r"^[\s*_~]*\[([^\]]+)\]\s*")
 # Labels become directory names; restrict to a safe alphabet to block
 # path-traversal attempts like ``[../etc]``.
 _SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-# A ``@@model <thread|channel> <model|default>`` line Claude emits to switch the
-# model; tolerates a stray pair of backticks (the model sometimes code-formats it).
-_MODEL_MARKER_RE = re.compile(r"^\s*`?@@model\s+(thread|channel)\s+([^\s`]+)`?\s*$", re.IGNORECASE)
+# A ``@@<model|effort> <thread|channel> <value|default>`` line Claude emits to pick
+# the model or the reasoning effort; tolerates a stray pair of backticks (the model
+# sometimes code-formats it).
+_PICK_MARKER_RE = re.compile(r"^\s*`?@@(model|effort)\s+(thread|channel)\s+([^\s`]+)`?\s*$", re.IGNORECASE)
 # Model names the claude CLI accepts for --model: aliases or full ids, optional [1m].
 _MODEL_NAME_RE = re.compile(r"^(?:opus|sonnet|haiku|fable|best|opusplan|claude-[a-z0-9.-]+)(?:\[1m\])?$")
 # Reasoning-effort levels the claude CLI accepts for --effort; ``max`` is thread/message-only.
@@ -235,7 +238,7 @@ _INTERRUPTED_REPLY = "Sorry, the run was interrupted before it finished."
 # NOT in _RUN_FAILURE_SENTINELS.
 _TIMEOUT_REPLY = "Sorry, the run stalled with no activity and was stopped. Try again or break it into a smaller step."
 
-# Notes appended to the posted reply when an @@model marker is refused or the
+# Notes appended to the posted reply when an @@model/@@effort marker is refused or the
 # re-run after a pick fails, and the line appended to the re-sent message once a
 # pick is recorded (see _run_session).
 _NOT_A_MODEL = (
@@ -250,7 +253,12 @@ _CTX_TOO_BIG_HERE = (
     "{model} is now this channel's default, but this thread stays put: its context is "
     "~{ctx} tokens, more than {model}'s {window} window."
 )
-_NO_CHANNEL_ENTRY = "This channel has no projects.json entry, so it can't hold a default model."
+_NOT_AN_EFFORT = "`{name}` isn't an effort level. Use low, medium, high, xhigh or max."
+_MAX_NOT_FOR_CHANNEL = (
+    "max is for a thread or a single message — say 'use max for this thread' or start "
+    "the message with [max]."
+)
+_NO_CHANNEL_ENTRY = "This channel has no projects.json entry, so it can't hold a default model or effort."
 _PROJECTS_UNWRITABLE = (
     "Couldn't update projects.json (it isn't valid JSON or can't be written), so the "
     "channel default is unchanged."
@@ -295,18 +303,19 @@ def _parse_worktree_tag(text: str) -> tuple[str | None, str]:
     return label, remaining
 
 
-def _parse_model_markers(reply: str) -> tuple[str, list[tuple[str, str]]]:
-    """Split *reply* into (clean_text, [(scope, name), ...]).
+def _parse_pick_markers(reply: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Split *reply* into (clean_text, [(kind, scope, value), ...]).
 
-    ``@@model <thread|channel> <model|default>`` lines are removed and collected
-    in order (lower-cased); the rest is rejoined and stripped, like ``@@attach``.
+    ``@@<model|effort> <thread|channel> <value|default>`` lines are removed and
+    collected in order (lower-cased); the rest is rejoined and stripped, like
+    ``@@attach``.
     """
     kept: list[str] = []
-    picks: list[tuple[str, str]] = []
+    picks: list[tuple[str, str, str]] = []
     for line in reply.splitlines():
-        m = _MODEL_MARKER_RE.match(line)
+        m = _PICK_MARKER_RE.match(line)
         if m:
-            picks.append((m.group(1).lower(), m.group(2).lower()))
+            picks.append((m.group(1).lower(), m.group(2).lower(), m.group(3).lower()))
         else:
             kept.append(line)
     return "\n".join(kept).strip(), picks
@@ -1370,9 +1379,10 @@ class ClaudeHandler:
         # thread_ts values the user stopped, so the daemon can suppress the
         # (partial) normal reply for that run.
         self._stopped: set[str] = set()
-        # thread_ts → the thread's model pick, and → prompt size of its last
-        # finished run (the model-switch context guard). Both persisted.
+        # thread_ts → the thread's model pick, → its effort pick, and → prompt size
+        # of its last finished run (the model-switch context guard). All persisted.
         self._thread_model: dict[str, str] = {}
+        self._thread_effort: dict[str, str] = {}
         self._thread_ctx: dict[str, int] = {}
 
     async def initialize(self) -> None:
@@ -1388,6 +1398,9 @@ class ClaudeHandler:
             self._thread_config[thread_ts] = (rec.get("cwd"), rec.get("plugin_dir"))
             if rec.get("model"):
                 self._thread_model[thread_ts] = rec["model"]
+            effort = rec.get("effort")
+            if isinstance(effort, str) and _EFFORT_NAME_RE.match(effort):
+                self._thread_effort[thread_ts] = effort
             if rec.get("ctx_tokens"):
                 self._thread_ctx[thread_ts] = rec["ctx_tokens"]
 
@@ -1563,6 +1576,9 @@ class ClaudeHandler:
     def _channel_model(self, channel: str) -> str | None:
         return (self._channel_id_to_project.get(channel) or {}).get("model")
 
+    def _channel_effort(self, channel: str) -> str | None:
+        return (self._channel_id_to_project.get(channel) or {}).get("effort")
+
     def _ctx_fits(self, thread_ts: str, model: str) -> bool:
         """False when the thread's last context is bigger than *model*'s known window."""
         window = _model_window(model)
@@ -1574,6 +1590,13 @@ class ClaudeHandler:
         else:
             self._thread_model.pop(thread_ts, None)
         session_store.upsert(thread_ts, model=model, path=self._store_path)
+
+    def _set_thread_effort(self, thread_ts: str, level: str | None) -> None:
+        if level:
+            self._thread_effort[thread_ts] = level
+        else:
+            self._thread_effort.pop(thread_ts, None)
+        session_store.upsert(thread_ts, effort=level, path=self._store_path)
 
     async def _run_session(
         self, prompt: str, *, session_id: str, resume: bool, plugin_dir: str | None,
@@ -1598,7 +1621,7 @@ class ClaudeHandler:
             cmd, prompt, cwd=cwd, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
         )
         prev_thread, prev_channel = self._thread_model.get(thread_ts), self._channel_model(channel)
-        text, notes, picked = await self._apply_model_markers(reply, thread_ts, channel)
+        text, notes, picked = await self._apply_pick_markers(reply, thread_ts, channel)
         if not picked:
             return _join_notes(text, notes)
         # The old run only acknowledged the pick; answer the same message after it.
@@ -1612,7 +1635,7 @@ class ClaudeHandler:
                 progress_cb=progress_cb,
             )
             if not _is_run_failure(reply):
-                text, more, _ = await self._apply_model_markers(reply, thread_ts, channel)
+                text, more, _ = await self._apply_pick_markers(reply, thread_ts, channel)
                 return _join_notes(text, notes + more)
         # The bridge note goes first, so the resume policy doesn't retry this reply.
         if new_model == model:
@@ -1621,30 +1644,48 @@ class ClaudeHandler:
         if self._thread_model.get(thread_ts) != prev_thread:
             self._set_thread_model(thread_ts, prev_thread)
         if self._channel_model(channel) != prev_channel:
-            await self._set_channel_model(channel, prev_channel)
+            await self._set_channel_field(channel, "model", prev_channel)
         failed = _SWITCH_FAILED.format(
             model=new_model or "the default model", old=model or "the default model",
         )
         return _join_notes(failed + "\n" + reply, notes)
 
-    async def _apply_model_markers(
+    async def _apply_pick_markers(
         self, reply: str, thread_ts: str, channel: str,
     ) -> tuple[str, list[str], bool]:
-        """Strip ``@@model`` lines from *reply* and record each pick.
+        """Strip ``@@model`` / ``@@effort`` lines from *reply* and record each pick.
 
         Returns ``(text, notes, picked)``: the reply without marker lines, one
-        plain sentence per refused pick (unknown name, thread context bigger
-        than the target's window, a channel pick that can't be stored — none of
-        which changes anything), and whether any pick was recorded. A channel
-        pick too small for this thread's context is still recorded for the
-        channel, with a note that this thread stays put.
+        plain sentence per refused pick (unknown model or effort level, thread
+        context bigger than the target model's window, ``max`` as a channel
+        effort, a channel pick that can't be stored — none of which changes
+        anything), and whether any pick was recorded. A channel model pick too
+        small for this thread's context is still recorded for the channel, with
+        a note that this thread stays put.
         """
-        text, picks = _parse_model_markers(reply)
+        text, picks = _parse_pick_markers(reply)
         if not picks:
             return reply, [], False
         notes: list[str] = []
         picked = False
-        for scope, name in picks:
+        for kind, scope, name in picks:
+            if kind == "effort":
+                level = None if name == "default" else name
+                if level and not _EFFORT_NAME_RE.match(level):
+                    notes.append(_NOT_AN_EFFORT.format(name=name))
+                    continue
+                if scope == "thread":
+                    self._set_thread_effort(thread_ts, level)
+                else:
+                    if level == "max":
+                        notes.append(_MAX_NOT_FOR_CHANNEL)
+                        continue
+                    refused = await self._set_channel_field(channel, "effort", level)
+                    if refused:
+                        notes.append(refused)
+                        continue
+                picked = True
+                continue
             model = None if name == "default" else name
             if model and not _MODEL_NAME_RE.match(model):
                 notes.append(_NOT_A_MODEL.format(name=name))
@@ -1660,7 +1701,7 @@ class ClaudeHandler:
                     continue
                 self._set_thread_model(thread_ts, model)
             else:
-                refused = await self._set_channel_model(channel, model)
+                refused = await self._set_channel_field(channel, "model", model)
                 if refused:
                     notes.append(refused)
                     continue
@@ -1669,36 +1710,36 @@ class ClaudeHandler:
             picked = True
         return text, notes, picked
 
-    async def _set_channel_model(self, channel: str, model: str | None) -> str | None:
-        """Write (or, for None, remove) ``"model"`` on the channel's projects.json entry.
+    async def _set_channel_field(self, channel: str, key: str, value: str | None) -> str | None:
+        """Write (or, for None, remove) *key* on the channel's projects.json entry.
 
         Applied live via ``reload_projects``. Returns None once written, or a
         note for the user when nothing changed: the channel has no projects.json
         entry, or the file can't be read (e.g. malformed) or written.
         """
-        key = (self._channel_id_to_project.get(channel) or {}).get("key")
-        if not key:
+        entry_key = (self._channel_id_to_project.get(channel) or {}).get("key")
+        if not entry_key:
             return _NO_CHANNEL_ENTRY
         try:
             mapping = _load_project_map()
-            if key not in mapping:
+            if entry_key not in mapping:
                 return _NO_CHANNEL_ENTRY
-            entry = mapping[key]
+            entry = mapping[entry_key]
             if isinstance(entry, str):
                 entry = {"path": entry}
-            if model:
-                entry["model"] = model
+            if value:
+                entry[key] = value
             else:
-                entry.pop("model", None)
+                entry.pop(key, None)
             # A plain-string entry collapses back once only its path is left.
-            mapping[key] = entry["path"] if set(entry) == {"path"} else entry
+            mapping[entry_key] = entry["path"] if set(entry) == {"path"} else entry
             # Atomic temp + fsync + replace, keeping the file's mode and non-ASCII keys.
             session_store.save(
                 mapping, PROJECTS_CONFIG, ensure_ascii=False,
                 mode=stat.S_IMODE(PROJECTS_CONFIG.stat().st_mode),
             )
         except (OSError, ValueError) as exc:  # ValueError covers JSONDecodeError
-            logger.warning("Couldn't set channel %s model in %s: %s", channel, PROJECTS_CONFIG, exc)
+            logger.warning("Couldn't set channel %s %s in %s: %s", channel, key, PROJECTS_CONFIG, exc)
             return _PROJECTS_UNWRITABLE
         await self.reload_projects()
         return None
@@ -1837,7 +1878,7 @@ class ClaudeHandler:
                 if isinstance(value, str):
                     config = {
                         "path": value, "plugin_dir": None, "worktrees": {},
-                        "model": None, "key": channel_key,
+                        "model": None, "effort": None, "key": channel_key,
                     }
                 else:
                     model = value.get("model")
@@ -1846,11 +1887,20 @@ class ClaudeHandler:
                             "Channel %s: ignoring invalid model %r in projects.json.", channel_key, model,
                         )
                         model = None
+                    effort = value.get("effort")
+                    if effort is not None and not (
+                        isinstance(effort, str) and _EFFORT_NAME_RE.match(effort) and effort != "max"
+                    ):
+                        logger.warning(
+                            "Channel %s: ignoring invalid effort %r in projects.json.", channel_key, effort,
+                        )
+                        effort = None
                     config = {
                         "path": value.get("path"),
                         "plugin_dir": value.get("plugin_dir"),
                         "worktrees": value.get("worktrees") or {},
                         "model": model,
+                        "effort": effort,
                         "key": channel_key,
                     }
 
