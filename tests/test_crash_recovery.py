@@ -11,9 +11,14 @@ from crash_recovery import recover_interrupted_runs, INTERRUPTED_NOTICE
 class RecordingSlackClient:
     def __init__(self):
         self.posts: list[dict] = []
+        self.deletes: list[dict] = []
 
     async def chat_postMessage(self, **kwargs):
         self.posts.append(kwargs)
+        return {"ok": True}
+
+    async def chat_delete(self, **kwargs):
+        self.deletes.append(kwargs)
         return {"ok": True}
 
 
@@ -97,6 +102,25 @@ class TestRecover:
         ))
         assert killed == []
         assert len(client.posts) == 1
+
+    def test_orphaned_status_message_is_deleted_and_cleared(self, tmp_path):
+        path = _store(tmp_path)
+        _seed(path, status_ts="S1")
+        client = RecordingSlackClient()
+        asyncio.run(recover_interrupted_runs(
+            client, store_path=path, is_alive=lambda pid: False, kill=lambda pid: None,
+        ))
+        assert client.deletes == [{"channel": "C1", "ts": "S1"}]
+        assert session_store.load(path)["T1"]["status_ts"] is None
+
+    def test_no_status_ts_means_no_delete(self, tmp_path):
+        path = _store(tmp_path)
+        _seed(path)  # no status_ts recorded
+        client = RecordingSlackClient()
+        asyncio.run(recover_interrupted_runs(
+            client, store_path=path, is_alive=lambda pid: False, kill=lambda pid: None,
+        ))
+        assert client.deletes == []
 
 
 def test_is_pid_alive_false_for_bogus_pid():

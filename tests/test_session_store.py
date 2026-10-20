@@ -66,7 +66,7 @@ class TestUpsert:
         assert data["T1"] == {
             "session_id": "s1", "cwd": "/c",
             "plugin_dir": None, "in_flight": False, "pid": None, "channel": None,
-            "ctx_pct": None, "ctx_nudged": 0, "cum_cost": 0.0,
+            "status_ts": None, "ctx_pct": None, "ctx_nudged": 0, "cum_cost": 0.0,
             "model": None, "ctx_tokens": None,
         }
 

@@ -46,6 +46,7 @@ def _default_record() -> dict[str, Any]:
         "in_flight": False,
         "pid": None,
         "channel": None,
+        "status_ts": None,  # live-status message ts while a run is in flight
         "ctx_pct": None,   # last run's context % of the model window
         "ctx_nudged": 0,   # highest severity band the agent has been nudged at
         "cum_cost": 0.0,   # unrounded USD spent across all messages in the thread
@@ -109,6 +110,7 @@ def upsert(
     channel: str | None = None,
     in_flight: bool | None = None,
     pid: Any = _UNSET,
+    status_ts: Any = _UNSET,
     ctx_pct: Any = _UNSET,
     ctx_nudged: "int | None" = None,
     cum_cost: "float | None" = None,
@@ -119,9 +121,8 @@ def upsert(
     """Merge the provided fields into ``thread_ts``'s record and persist.
 
     Only fields you pass are changed; omitted fields keep their stored value.
-    ``pid`` and ``model`` use a sentinel default so ``None`` can be written
-    explicitly (e.g. to clear a finished run or a model pick) while omitting
-    them leaves them untouched.
+    ``pid`` / ``status_ts`` / ``ctx_pct`` / ``model`` use a sentinel default so
+    passing ``None`` explicitly clears them while omitting leaves them untouched.
 
     Returns the full updated map.
     """
@@ -140,6 +141,8 @@ def upsert(
         record["in_flight"] = in_flight
     if pid is not _UNSET:
         record["pid"] = pid
+    if status_ts is not _UNSET:
+        record["status_ts"] = status_ts
     if ctx_pct is not _UNSET:
         record["ctx_pct"] = ctx_pct
     if ctx_nudged is not None:
