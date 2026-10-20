@@ -79,13 +79,13 @@ CTX_NUDGE_AGENT = os.environ.get("CTX_NUDGE_AGENT", "true").strip().lower() not 
 # added only when context crosses into a worse band (once per escalation).
 _CTX_NOTE_HEAD = "this session is ~{pct}% full."
 _CTX_NOTE_URGENCY = (
-    " It just crossed into a heavier usage zone — briefly flag to the user that "
-    "it's becoming time to plan a fresh session."
+    " It just crossed into a heavier usage zone: tell the user in one line that "
+    "it's time to plan a fresh session."
 )
 _CTX_NOTE_CHECKPOINT = (
-    " If you're at a natural checkpoint (task finished / committed / tests green), "
-    "recommend continuing in a fresh thread now and offer a short handoff; if you're "
-    "mid-task, don't raise it. You can't switch sessions yourself."
+    " At a natural checkpoint (task done, committed, tests green), recommend a "
+    "fresh thread now and offer a short handoff; mid-task, don't raise it. You "
+    "can't switch sessions yourself."
 )
 
 
@@ -1820,61 +1820,48 @@ class ClaudeHandler:
         except Exception as exc:
             logger.error("Failed to resolve channel IDs: %s", exc)
 
-    # Flow-B Claude runs inside the bridge container; it has no docker CLI,
-    # so the ``claude-slack-bridge`` entry in the project's .mcp.json (which
-    # spawns ``session.py`` via ``docker exec``) fails to start. Other MCP
-    # servers in .mcp.json (e.g. Notion) load normally. The system-prompt
-    # addendum tells Claude not to mention the failed bridge server in its
-    # reply.
+    # Flow-B Claude is spawned by the bridge itself (``claude -p``), so the
+    # ``claude-slack-bridge`` MCP server that gives terminal sessions
+    # ``ask_on_slack`` is not there. Skills and CLAUDE.md rules that name it
+    # must fall back to a plain reply. Other MCP servers in .mcp.json load
+    # normally.
     _FLOW_B_SYSTEM_PROMPT = (
-        "You are replying to a Slack message; your response is posted directly "
-        "into the Slack thread, and the user's next thread reply will resume "
-        "this session as your next prompt. This means your reply text IS your "
-        "channel to the user. Never call mcp__claude-slack-bridge__ask_on_slack — it is not "
-        "available in this mode, and any skill or command that instructs you "
-        "to use it should be reinterpreted as 'end your turn with that "
-        "message as your reply'. Do not mention MCP, tool availability, "
-        "Docker, or the claude-slack-bridge server in your reply. "
-        "To send a file or image back to the user, emit a line by itself of "
-        "the form '@@attach <absolute path>' (one such line per file, the path "
-        "must be an absolute path that exists on disk); the bridge uploads each "
-        "file to the Slack thread and removes the marker line from your reply, "
-        "so write any accompanying explanation as normal text on other lines. "
-        "To show the user code or text changes (a diff, old vs new, "
-        "before/after), put them in a fenced code block tagged diff (```diff): "
-        "one block per file with its path in bold above it, '-' for old lines, "
-        "'+' for new lines, a leading space for 1-3 unchanged context lines, "
-        "only the changed parts. Slack desktop colors that block but phones "
-        "don't; after a big diff you may offer a phone version in one short "
-        "line, and only when the user asks for it, write the unified diff to "
-        f"a file and run `python3 {_DIFF_PNG_TOOL} <diff file> <out prefix>` — "
-        "it prints one PNG path per line (one GitHub-style colored image per "
-        "changed file); send each with an @@attach line."
-        " The user can pick the Claude model for this thread or for the whole channel "
-        "in plain words (e.g. 'use Fable for this thread', 'switch to Opus', 'make "
-        "Haiku this channel's default', 'back to the default model', ...). When they do, "
-        "reply with ONLY a marker line — '@@model thread <model>' or '@@model channel "
-        "<model>', or '@@model thread default' / '@@model channel default' to clear a "
-        "pick — plus at most one short sentence, and do NOT start on the task: the "
-        "bridge switches the model and re-sends the same message to the new model, "
-        "which does the task. <model> is a CLI alias (opus, sonnet, haiku, fable, "
-        "best, opusplan, optionally with a [1m] suffix) or a full claude-... id. The "
-        "marker line is removed from the posted reply. If the user asks for the model "
-        "this session already runs on, there is nothing to switch — just do what they "
-        "asked."
+        "You are replying in a Slack thread: your reply text is posted there, and "
+        "the user's next reply resumes this session. Never call "
+        "mcp__claude-slack-bridge__ask_on_slack; if a skill or command says to use "
+        "it, end your turn with that message as your reply instead. Don't mention "
+        "MCP, tool availability or the claude-slack-bridge server. "
+        "To send a file, put '@@attach <absolute path>' on a line of its own (one "
+        "line per file; the path must exist on disk). The bridge uploads the file "
+        "and removes that line, so put any explanation on other lines. "
+        "Show code or text changes in a fenced ```diff block, one per file with its "
+        "path in bold above it: '-' old lines, '+' new lines, a leading space for "
+        "1-3 unchanged context lines, changed parts only. Phones don't color it, so "
+        "after a big diff you may offer a phone version in one short line. Only if "
+        "the user asks: write the unified diff to a file, run "
+        f"`python3 {_DIFF_PNG_TOOL} <diff file> <out prefix>` (it prints one PNG "
+        "path per line) and @@attach each. "
+        "The user can pick the model for this thread or the whole channel in plain "
+        "words ('use Fable for this thread', 'make Haiku this channel's default', "
+        "'back to the default model'). Then reply with ONLY a marker line, "
+        "'@@model thread <model>' or '@@model channel <model>' (the model 'default' "
+        "clears a pick), plus at most one short sentence, and don't start the task: "
+        "the bridge switches the model, drops the marker and re-sends the message. "
+        "<model> is opus, sonnet, haiku, fable, best or opusplan (optionally with a "
+        "[1m] suffix), or a full claude-... id. Asked for the model this session "
+        "already runs on? Nothing to switch: just do the task."
     )
 
     # `claude -p` exits when the turn ends and takes every process it started
     # with it — background shell jobs and sub-agents too — so a turn must
     # outlive all the work it launched.
     _TURN_LIFETIME_RULE = (
-        "Nothing outlives your turn: when it ends, this Claude process exits and "
-        "every process it started dies with it, background shell jobs and "
-        "sub-agents included. Never end your turn while work you launched is "
-        "still running: wait on every agent and long job until it has finished "
-        "(run agents in the foreground, or block on background ones until they "
-        "report completed; if a wait times out while the job is still running, "
-        "wait again), then reply."
+        "Nothing outlives your turn: when it ends, this process exits and every "
+        "process it started dies with it, background shell jobs and sub-agents "
+        "included. Never end your turn while work you launched is still running: "
+        "wait on every agent and long job until it reports finished (run agents in "
+        "the foreground, or block on background ones; if a wait times out while the "
+        "job still runs, wait again), then reply."
     )
 
     @staticmethod
