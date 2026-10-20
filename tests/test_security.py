@@ -255,6 +255,7 @@ class TestRedactSecrets:
         assert "abcdef0123456789xyz" not in out
 
     @pytest.mark.parametrize("token", [
+        # Built from two pieces so secret scanners don't flag this fake token.
         "xoxb-" + "1234567890-abcdefghijklmnop",
         "sk-ant-api03-abc123DEF456ghi789JKL012",
         "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
