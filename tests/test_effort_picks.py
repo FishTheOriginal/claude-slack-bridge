@@ -349,12 +349,29 @@ class TestOneOffTag:
             assert h._thread_config[ts] == (str(wt), None)
             assert effort_flag(run["cmd"]) == "xhigh" and run["prompt"] == "fix it"
 
-    def test_thread_reply_tag_beats_thread_pick_and_survives_retry_and_scrape(self, tmp_path, env):
-        h = with_thread(make(tmp_path, env, replies=[FAIL, FAIL, "scraped"]), tmp_path)
+    def test_thread_reply_tag_beats_thread_pick_and_survives_the_resume_retry(self, tmp_path, env):
+        # Both resumes fail: the error comes back and the session is kept (no scrape).
+        h = with_thread(make(tmp_path, env, replies=[FAIL, FAIL]), tmp_path)
         h._thread_effort["T1"] = "low"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "<@UBOT> [max] go")) == "scraped"
-        assert [effort_flag(r["cmd"]) for r in h.runs] == ["max", "max", "max"]
-        assert h.runs[2]["prompt"].startswith("The following is a Slack conversation")  # scrape path
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "<@UBOT> [max] go")) == FAIL
+        assert len(h.runs) == 2
+        assert [effort_flag(r["cmd"]) for r in h.runs] == ["max", "max"]
+        assert all("--resume" in r["cmd"] and r["prompt"] == "go" for r in h.runs)
+        assert h._sessions["T1"] == "sid-1"
+        assert h._thread_effort["T1"] == "low"
+
+    def test_thread_reply_tag_beats_thread_pick_on_the_scrape_fallback(self, tmp_path, env, monkeypatch):
+        # The session's jsonl is gone, so the reply goes straight to the scrape path.
+        monkeypatch.setattr(claude_handler, "_jsonl_path", lambda cwd, sid: tmp_path / "gone.jsonl")
+        h = with_thread(make(tmp_path, env, replies=["scraped"]), tmp_path)
+        h._thread_effort["T1"] = "low"
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "<@UBOT> [max] go"))
+        assert reply == claude_handler._NEW_SESSION_NOTE + "scraped"
+        assert len(h.runs) == 1
+        assert effort_flag(h.runs[0]["cmd"]) == "max"
+        assert "--session-id" in h.runs[0]["cmd"]
+        assert h.runs[0]["prompt"].startswith("The following is a Slack conversation")
+        assert h._sessions["T1"] != "sid-1"                    # the new session was swapped in
         assert h._thread_effort["T1"] == "low"
 
     def test_tag_applies_to_the_rerun_after_a_pick(self, tmp_path, env):
@@ -377,6 +394,13 @@ class TestStatusLine:
         assert "fable-5-1 · effort high" in t.snapshot(now=1.0).meta
         assert "effort high" in t.snapshot(now=2.0, done=True).meta
         assert "effort" not in _ProgressTracker(start=0.0).snapshot(now=1.0).meta
+
+    def test_effort_sits_between_the_model_and_the_plan_quota(self):
+        t = _ProgressTracker(start=0.0, effort="high")
+        t.ingest({"type": "system", "subtype": "init", "model": "claude-fable-5-1"})
+        t._usage = {"windows": [{"label": "5h", "pct": 3, "reset": None}], "scoped": None}
+        resource_line = t.snapshot(now=1.0).meta.splitlines()[1]
+        assert resource_line.endswith(f"fable-5-1 · effort high · {claude_handler._ctx_icon(3)} 5h 3%")
 
     def test_run_claude_builds_the_tracker_with_the_thread_label_and_clears_it(self, tmp_path, monkeypatch):
         from test_claude_handler import FakeProcess, _patch_subprocess

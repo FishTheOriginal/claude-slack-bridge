@@ -13,6 +13,7 @@ Use it to eyeball layout changes before merging/deploying.
 import asyncio
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -125,9 +126,19 @@ def render(blocks) -> str:
     return "\n".join(out)
 
 
-def show(title, progress):
+async def _feed(reporter, snapshots):
+    for snap in snapshots:
+        await reporter(snap)
+
+
+def show(title, *snapshots):
+    """Feed *snapshots* to one reporter and print the message it ends on.
+
+    A done snapshot only edits a status message that is already up (a run that
+    finishes first posts none), so the done panel is fed a live one first.
+    """
     client = _CaptureClient()
-    asyncio.run(_ProgressReporter(client, "C", "T")(progress))
+    asyncio.run(_feed(_ProgressReporter(client, "C", "T"), snapshots))
     print(f"\n\x1b[1m=== {title} ===\x1b[0m")
     print(render(client.blocks))
 
@@ -146,6 +157,16 @@ def run_scenario(effort: str) -> _ProgressTracker:
         if ev["type"] == "assistant" and "usage" not in ev["message"]:
             ev["message"]["usage"] = dict(per_call)
         t.ingest(ev)
+    # A plan-quota snapshot, as the daemon sets it from quota.get(), so the
+    # resource line shows its full tail: … · model · effort · quota.
+    now = time.time()
+    t._usage = {
+        "windows": [
+            {"label": "5h", "pct": 3, "reset": int(now + 2 * 3600 + 600)},
+            {"label": "7d", "pct": 57, "reset": int(now + 4 * 86400 + 600)},
+        ],
+        "scoped": {"name": "Fable", "pct": 70},
+    }
     return t
 
 
@@ -154,7 +175,7 @@ def main():
     show("LIVE (while running)", t.snapshot(now=134.0))
     show("LIVE (quiet — idle hint)", t.snapshot(now=180.0, idle=46.0))
     show("LIVE (one-off [max] message)", run_scenario("max (this message)").snapshot(now=134.0))
-    show("FINAL SUMMARY (done)", t.snapshot(now=134.0, done=True))
+    show("FINAL SUMMARY (done)", t.snapshot(now=134.0), t.snapshot(now=134.0, done=True))
 
 
 if __name__ == "__main__":

@@ -155,7 +155,7 @@ Each run takes the first of these that is set:
 
 one-off tag → thread pick → channel `effort` → per-model default in `model_context.json` (`fable: high`, `opus: xhigh`, `sonnet: high`, `haiku: medium`, `default: high`; edit the file and restart to change it)
 
-The table keys match parts of the model id. When the bridge passes no `--model` (no pick and no `CLAUDE_MODEL`), it looks up the `model` from `~/.claude/settings.json`.
+The table keys match parts of the model id. When the bridge passes no `--model` (no pick and no `CLAUDE_MODEL`), it uses the `model` from `~/.claude/settings.json`, which the bridge reads once at start; restart the bridge after editing that file.
 
 ### One message only: `[level]`
 
