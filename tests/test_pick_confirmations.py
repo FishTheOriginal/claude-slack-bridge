@@ -68,6 +68,13 @@ class TestOnReply:
         assert asyncio.run(h.handle_thread_reply("C1", "T1", "make medium the channel default")) == \
             'ok\n🎚️ Default effort for this channel: medium (was high) — say "back to the default effort for this channel" to undo.'
 
+    def test_channel_effort_was_follows_the_channel_model_not_the_threads(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@effort channel xhigh", "ok"],
+                             mapping={"C1": {"path": str(tmp_path), "model": "haiku"}}), tmp_path)
+        h._thread_model["T1"] = "fable"                   # fable's default is high, haiku's medium
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make xhigh this channel's default effort")) == \
+            'ok\n🎚️ Default effort for this channel: xhigh (was medium) — say "back to the default effort for this channel" to undo.'
+
     def test_channel_model_clear_falls_back_to_env_model(self, tmp_path, env, monkeypatch):
         monkeypatch.setenv("CLAUDE_MODEL", "opus")
         h = with_thread(make(tmp_path, env, replies=["@@model channel default", "ok"],

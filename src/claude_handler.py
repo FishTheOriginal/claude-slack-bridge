@@ -1687,15 +1687,19 @@ class ClaudeHandler:
         """Effective value per (kind, scope), for confirmation lines.
 
         Thread scope: what this thread runs on (no one-off tag). Channel scope:
-        the channel's pick, else what a pick-less thread on this model gets
-        (CLAUDE_MODEL / the model family's effort default). None = nothing set.
+        the channel's pick, else what a pick-less thread in this channel gets —
+        CLAUDE_MODEL, and the effort default of the channel's model family (not
+        this thread's). None = nothing set.
         """
         model = self._effective_model(thread_ts, channel)
+        channel_model = self._channel_model(channel) or os.environ.get("CLAUDE_MODEL") or None
         return {
             ("model", "thread"): model,
-            ("model", "channel"): self._channel_model(channel) or os.environ.get("CLAUDE_MODEL") or None,
+            ("model", "channel"): channel_model,
             ("effort", "thread"): self._effective_effort(thread_ts, channel, model)[0],
-            ("effort", "channel"): self._channel_effort(channel) or _model_effort_default(model or _SETTINGS_MODEL),
+            ("effort", "channel"): (
+                self._channel_effort(channel) or _model_effort_default(channel_model or _SETTINGS_MODEL)
+            ),
         }
 
     def _channel_model(self, channel: str) -> str | None:
@@ -1757,6 +1761,7 @@ class ClaudeHandler:
             thread_ts, model or "default", effort or "none", source or "none",
         )
         self._effort_label[thread_ts] = _effort_display(effort, source)
+        # For a /cmd message the allowed note lands in its $ARGUMENTS, like the attachment and context notes.
         reply = await self._run_claude(
             cmd, prompt + allowed, cwd=cwd, thread_ts=thread_ts, channel=channel,
             progress_cb=progress_cb,
@@ -2116,7 +2121,7 @@ class ClaudeHandler:
     _FLOW_B_SYSTEM_PROMPT = (
         "You are replying in a Slack thread: your reply text is posted there and the "
         "user's next reply resumes this session. Never call "
-        "mcp__claude-slack-bridge__ask_on_slack (unavailable here); if a skill or "
+        "mcp__claude-slack-bridge__ask_on_slack; if a skill or "
         "command says to use it, end your turn with that message as your reply instead. "
         "Don't mention MCP, tool availability, Docker or the claude-slack-bridge server."
         " To send a file, put '@@attach <absolute path>' on its own line (one per file, "
@@ -2136,8 +2141,9 @@ class ClaudeHandler:
         "<level>'; the value 'default' clears a pick — plus at most one short sentence, "
         "and do NOT start the task: the bridge records it, drops the marker and "
         "re-sends the message. Asked for a pick without the note, switch nothing (no "
-        "marker) and say it needs an @-mention. <model>: opus, sonnet, haiku, "
-        "fable, best, opusplan or a claude-... id (any may end in [1m]); <level>: low, "
+        "marker) and say it needs an @-mention, then do the task. <model>: opus, "
+        "sonnet, haiku, fable, best, opusplan or a claude-... id (any may end in [1m]); "
+        "<level>: low, "
         "medium, high, xhigh, max — max is for a thread only, never a channel default. "
         "Asked to switch to what this session already runs on? Nothing to switch: just "
         "do the task."
