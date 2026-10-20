@@ -21,7 +21,7 @@ class FakeSlack:
 
 
 class SpyHandler(ClaudeHandler):
-    """Scripted _run_claude: records (cmd, prompt), pops the next reply.
+    """Scripted _run_claude: records (cmd, prompt, effort label), pops the next reply.
 
     A callable reply is called with the handler (to fake a run's side effects).
     """
@@ -31,7 +31,7 @@ class SpyHandler(ClaudeHandler):
         self._scripted = list(replies)
 
     async def _run_claude(self, cmd, prompt, cwd=None, thread_ts=None, channel=None, progress_cb=None):
-        self.runs.append({"cmd": cmd, "prompt": prompt})
+        self.runs.append({"cmd": cmd, "prompt": prompt, "effort": self._effort_label.get(thread_ts, "")})
         reply = self._scripted.pop(0)
         return reply(self) if callable(reply) else reply
 

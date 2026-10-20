@@ -3,7 +3,8 @@
 
 Feeds a scripted sequence of claude stream-json events through the real
 _ProgressTracker, renders the blocks the daemon would post via the real
-_ProgressReporter, and prints a text approximation of how Slack would show it.
+_ProgressReporter, and prints a text approximation of how Slack would show it
+— including the effort segment of the resource line, both sticky and one-off.
 
 Run:  ./.venv/bin/python tools/preview_status.py
 Use it to eyeball layout changes before merging/deploying.
@@ -131,7 +132,8 @@ def show(title, progress):
     print(render(client.blocks))
 
 
-def main():
+def run_scenario(effort: str) -> _ProgressTracker:
+    """Feed SCENARIO into a tracker whose status line shows the *effort* label."""
     # Per-API-call usage: each turn re-reads a large cached prompt (cache_read
     # accumulates into a big ⚡ total) while the last call's prompt size is what
     # ctx shows. Mirrors a real long run (↑ small, ↓ small, ⚡ big).
@@ -139,13 +141,19 @@ def main():
                 "cache_read_input_tokens": 610000, "cache_creation_input_tokens": 0}
     # prior_cost simulates earlier messages in the thread, so the meta shows both
     # this message's cost and the running thread total ("$x msg · $y total").
-    t = _ProgressTracker(start=0.0, prior_cost=6.0)
+    t = _ProgressTracker(start=0.0, prior_cost=6.0, effort=effort)
     for ev in SCENARIO:
         if ev["type"] == "assistant" and "usage" not in ev["message"]:
             ev["message"]["usage"] = dict(per_call)
         t.ingest(ev)
+    return t
+
+
+def main():
+    t = run_scenario("high")  # a sticky pick (thread/channel/default)
     show("LIVE (while running)", t.snapshot(now=134.0))
     show("LIVE (quiet — idle hint)", t.snapshot(now=180.0, idle=46.0))
+    show("LIVE (one-off [max] message)", run_scenario("max (this message)").snapshot(now=134.0))
     show("FINAL SUMMARY (done)", t.snapshot(now=134.0, done=True))
 
 

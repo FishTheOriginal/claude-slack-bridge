@@ -344,6 +344,13 @@ def _runs_on(model: str | None, effort: str | None) -> str:
     return f"{name} at {effort} effort" if effort else name
 
 
+def _effort_display(level: str | None, source: str) -> str:
+    """The status line's effort label: ``high``, ``max (this message)`` for a tag, ``""`` for none."""
+    if level is None:
+        return ""
+    return f"{level} (this message)" if source == "tag" else level
+
+
 def _resolve_dynamic_worktree(default_path: str, label: str) -> str | None:
     """Resolve *label* to a sibling worktree directory of *default_path*.
 
@@ -828,12 +835,13 @@ class _ProgressTracker:
     Everything is derived from the events the CLI already emits — no LLM calls.
     """
 
-    def __init__(self, start: float, prior_cost: float = 0.0) -> None:
+    def __init__(self, start: float, prior_cost: float = 0.0, *, effort: str = "") -> None:
         self._start = start
         # Unrounded USD already spent on EARLIER messages in this thread, so the
         # meta can show both this message's cost and the running thread total. Kept
         # as a float and summed before rounding — never add already-rounded dollars.
         self._prior_cost = prior_cost
+        self._effort = effort                # display label for the resource line ("" = none)
         self._cap = PROGRESS_ACTIONS if PROGRESS_ACTIONS > 0 else 99
         # Rolling action history (oldest→newest), retained a bit beyond the cap.
         # (seq, text) pairs: each line carries the sequence number it was born
@@ -1301,6 +1309,8 @@ class _ProgressTracker:
         line_b.append(elapsed)
         if self._model:
             line_b.append(_short_model(self._model))
+        if self._effort:  # right after the model it applies to
+            line_b.append(f"effort {self._effort}")
         q = quota.format_status(self._usage, _ctx_icon)  # plan quota: 🟠 wk 52% · Fable 70%
         if q:
             line_b.append(q)
@@ -1402,6 +1412,11 @@ class ClaudeHandler:
         self._thread_model: dict[str, str] = {}
         self._thread_effort: dict[str, str] = {}
         self._thread_ctx: dict[str, int] = {}
+        # thread_ts → effort label of the run about to spawn, for its status line.
+        # _run_session sets it before each _run_claude, which reads and clears it:
+        # handler state rather than a parameter, since many test stubs replace
+        # _run_claude with a fixed signature.
+        self._effort_label: dict[str, str] = {}
 
     async def initialize(self) -> None:
         """Cache the bot's own user ID and resolve channel names to IDs."""
@@ -1668,6 +1683,7 @@ class ClaudeHandler:
             "Thread %s: model=%s effort=%s (%s)",
             thread_ts, model or "default", effort or "none", source or "none",
         )
+        self._effort_label[thread_ts] = _effort_display(effort, source)
         reply = await self._run_claude(
             cmd, prompt, cwd=cwd, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
         )
@@ -1688,6 +1704,7 @@ class ClaudeHandler:
                 "Thread %s: model=%s effort=%s (%s)",
                 thread_ts, new_model or "default", new_effort or "none", new_source or "none",
             )
+            self._effort_label[thread_ts] = _effort_display(new_effort, new_source)
             reply = await self._run_claude(
                 cmd, prompt, cwd=cwd, thread_ts=thread_ts, channel=channel,
                 progress_cb=progress_cb,
@@ -2180,7 +2197,10 @@ class ClaudeHandler:
             if thread_ts is not None:
                 rec = session_store.load(self._store_path).get(thread_ts) or {}
                 prior_cost = rec.get("cum_cost") or 0.0
-            tracker = _ProgressTracker(loop.time(), prior_cost=prior_cost)
+            tracker = _ProgressTracker(
+                loop.time(), prior_cost=prior_cost,
+                effort=self._effort_label.get(thread_ts, ""),
+            )
             last_event = loop.time()
             flushed_once = False
             idle_killed = False
@@ -2319,6 +2339,7 @@ class ClaudeHandler:
         finally:
             if thread_ts is not None:
                 self._processes.pop(thread_ts, None)
+                self._effort_label.pop(thread_ts, None)
 
     @staticmethod
     def _log_stream_event(event: Any) -> None:

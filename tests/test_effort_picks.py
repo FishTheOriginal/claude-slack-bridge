@@ -8,8 +8,8 @@ import pytest
 import claude_handler
 import session_store
 from claude_handler import (
-    ClaudeHandler, _BUILTIN_MODEL_EFFORT, _EFFORT_NAME_RE, _model_effort_default,
-    _parse_leading_tags,
+    ClaudeHandler, _BUILTIN_MODEL_EFFORT, _EFFORT_NAME_RE, _ProgressTracker, _effort_display,
+    _model_effort_default, _parse_leading_tags,
 )
 from test_model_switch import (  # noqa: F401  (env is a fixture)
     FakeSlack, SpyHandler, env, make, model_flag, system_prompt, with_thread,
@@ -363,3 +363,49 @@ class TestOneOffTag:
         assert [effort_flag(r["cmd"]) for r in h.runs] == ["max", "max"]
         assert h._thread_effort["T1"] == "high"
         assert h.runs[1]["prompt"].startswith("use high for this thread, then go")
+
+
+class TestStatusLine:
+    def test_effort_display(self):
+        assert _effort_display("high", "thread") == "high"
+        assert _effort_display("max", "tag") == "max (this message)"
+        assert _effort_display(None, "") == ""
+
+    def test_tracker_shows_effort_after_model_live_and_done(self):
+        t = _ProgressTracker(start=0.0, effort="high")
+        t.ingest({"type": "system", "subtype": "init", "model": "claude-fable-5-1"})
+        assert "fable-5-1 · effort high" in t.snapshot(now=1.0).meta
+        assert "effort high" in t.snapshot(now=2.0, done=True).meta
+        assert "effort" not in _ProgressTracker(start=0.0).snapshot(now=1.0).meta
+
+    def test_run_claude_builds_the_tracker_with_the_thread_label_and_clears_it(self, tmp_path, monkeypatch):
+        from test_claude_handler import FakeProcess, _patch_subprocess
+        made = {}
+
+        class Spy(_ProgressTracker):
+            def __init__(self, start, prior_cost=0.0, *, effort=""):
+                made["effort"] = effort
+                super().__init__(start, prior_cost, effort=effort)
+        monkeypatch.setattr(claude_handler, "_ProgressTracker", Spy)
+        _patch_subprocess(monkeypatch, FakeProcess([json.dumps({"type": "result", "result": "hi"}).encode() + b"\n"]))
+        h = ClaudeHandler(FakeSlack(), store_path=tmp_path / "sessions.json")
+        h._effort_label["T1"] = "max (this message)"
+        assert asyncio.run(h._run_claude(["claude"], "p", cwd=None, thread_ts="T1")) == "hi"
+        assert made["effort"] == "max (this message)"
+        assert "T1" not in h._effort_label
+
+    def test_run_session_labels_a_one_off_run_and_its_rerun(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@effort thread xhigh", "ok"]), tmp_path)
+        asyncio.run(h.handle_thread_reply("C1", "T1", "[max] use xhigh for this thread"))
+        assert [r["effort"] for r in h.runs] == ["max (this message)", "max (this message)"]
+
+    def test_run_session_relabels_the_rerun_after_a_pick(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@effort thread xhigh", "ok"]), tmp_path)
+        asyncio.run(h.handle_thread_reply("C1", "T1", "use xhigh for this thread"))
+        assert [r["effort"] for r in h.runs] == ["high", "xhigh"]
+
+    def test_run_session_labels_a_sticky_run(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["ok"]), tmp_path)
+        h._thread_effort["T1"] = "xhigh"
+        asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
+        assert h.runs[0]["effort"] == "xhigh"
