@@ -61,35 +61,97 @@ def make_daemon(monkeypatch) -> SlackDaemon:
 
 
 class TestThreadReplyMention:
-    """A leading bot mention is dropped from thread replies so '/cmd' lands first."""
+    """A leading bot mention is dropped from thread replies so '/cmd' lands first;
+    a mention ANYWHERE in the raw text makes the message 'mentioned' (picks allowed)."""
 
-    def _reply_text(self, monkeypatch, text):
+    def _reply(self, monkeypatch, text, via_app_mention=False):
         d = make_daemon(monkeypatch)
         d._bot_user_id = "U_bot"
         monkeypatch.setattr(d._access_control, "is_allowed", lambda **k: True)
         seen = []
 
-        async def fake_reply(channel, thread_ts, text, event_ts, raw_files):
-            seen.append(text)
+        async def fake_reply(channel, thread_ts, text, event_ts, raw_files, *, mentioned):
+            seen.append((text, mentioned))
 
         monkeypatch.setattr(d, "_handle_claude_thread_reply", fake_reply)
+        event = {"user": "U_human", "channel": "C1", "thread_ts": "100.1", "ts": "200.9", "text": text}
 
         async def run():
-            await d._handle_slack_message(
-                {"user": "U_human", "channel": "C1", "thread_ts": "100.1", "ts": "200.9", "text": text}
-            )
+            await (d._handle_app_mention(event) if via_app_mention else d._handle_slack_message(event))
             await asyncio.sleep(0)  # let the created reply task run
 
         asyncio.run(run())
         return seen[0]
 
     def test_strips_leading_mention_and_spaces(self, monkeypatch):
-        assert self._reply_text(monkeypatch, "<@U_bot> /bias is it worth it?") == "/bias is it worth it?"
-        assert self._reply_text(monkeypatch, " /bias is it worth it?") == "/bias is it worth it?"
+        assert self._reply(monkeypatch, "<@U_bot> /bias is it worth it?") == ("/bias is it worth it?", True)
+        assert self._reply(monkeypatch, " /bias is it worth it?") == ("/bias is it worth it?", False)
 
     def test_keeps_other_and_mid_message_mentions(self, monkeypatch):
-        assert self._reply_text(monkeypatch, "<@U_dana> look") == "<@U_dana> look"
-        assert self._reply_text(monkeypatch, "ask <@U_bot> about it") == "ask <@U_bot> about it"
+        assert self._reply(monkeypatch, "<@U_dana> look") == ("<@U_dana> look", False)
+        assert self._reply(monkeypatch, "ask <@U_bot> about it") == ("ask <@U_bot> about it", True)
+
+    def test_mid_text_mention_counts_and_stays(self, monkeypatch):
+        assert self._reply(monkeypatch, "please <@U_bot> use xhigh for this thread") == \
+            ("please <@U_bot> use xhigh for this thread", True)
+
+    def test_plain_reply_is_not_mentioned(self, monkeypatch):
+        assert self._reply(monkeypatch, "use xhigh for this thread") == ("use xhigh for this thread", False)
+
+    def test_app_mention_event_takes_the_same_path(self, monkeypatch):
+        assert self._reply(monkeypatch, "<@U_bot> use xhigh", via_app_mention=True) == ("use xhigh", True)
+
+
+class TestMentionedReachesTheHandler:
+    def test_top_level_message_is_mentioned(self, monkeypatch):
+        d = make_daemon(monkeypatch)
+        d._bot_user_id = "U_bot"
+        monkeypatch.setattr(d._access_control, "is_allowed", lambda **k: True)
+        seen = []
+
+        async def fake_new(channel, message_ts, text, trigger_ts, raw_files, *, mentioned):
+            seen.append((text, mentioned))
+
+        monkeypatch.setattr(d, "_handle_claude_new_message", fake_new)
+
+        async def run():
+            await d._handle_slack_message({"user": "U_human", "channel": "C1", "ts": "100.1", "text": "<@U_bot> hi"})
+            await asyncio.sleep(0)
+
+        asyncio.run(run())
+        assert seen == [("hi", True)]
+
+    def test_thread_reply_passes_mentioned_to_the_handler(self, monkeypatch):
+        d = make_daemon(monkeypatch)
+        seen = {}
+
+        async def fake(channel, thread_ts, text, files=None, progress_cb=None, *, mentioned):
+            seen["m"] = mentioned
+            return "r"
+
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
+            return None
+
+        monkeypatch.setattr(d._claude, "handle_thread_reply", fake)
+        monkeypatch.setattr(d, "_post_response", fake_post)
+        asyncio.run(d._handle_claude_thread_reply("C1", "100.1", "more", "200.9", mentioned=False))
+        assert seen["m"] is False
+
+    def test_new_message_passes_mentioned_to_the_handler(self, monkeypatch):
+        d = make_daemon(monkeypatch)
+        seen = {}
+
+        async def fake(channel, message_ts, text, files=None, progress_cb=None, *, mentioned):
+            seen["m"] = mentioned
+            return "r"
+
+        async def fake_post(channel, thread_ts, text, footer_blocks=None):
+            return None
+
+        monkeypatch.setattr(d._claude, "handle_message", fake)
+        monkeypatch.setattr(d, "_post_response", fake_post)
+        asyncio.run(d._handle_claude_new_message("C1", "100.1", "hi", "100.1", mentioned=True))
+        assert seen["m"] is True
 
 
 class TestTriggerMap:
@@ -102,7 +164,7 @@ class TestReactionLifecycle:
     def test_new_message_adds_then_removes_octagonal_sign(self, monkeypatch):
         d = make_daemon(monkeypatch)
 
-        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None):
+        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None, mentioned=True):
             return "the reply"
 
         async def fake_post(channel, thread_ts, text, footer_blocks=None):
@@ -124,7 +186,7 @@ class TestReactionLifecycle:
     def test_thread_reply_uses_reply_ts_as_trigger(self, monkeypatch):
         d = make_daemon(monkeypatch)
 
-        async def fake_reply(channel, thread_ts, text, files=None, progress_cb=None):
+        async def fake_reply(channel, thread_ts, text, files=None, progress_cb=None, mentioned=True):
             return "reply"
 
         async def fake_post(channel, thread_ts, text, footer_blocks=None):
@@ -145,7 +207,7 @@ class TestReactionLifecycle:
     def test_reaction_removed_even_on_error(self, monkeypatch):
         d = make_daemon(monkeypatch)
 
-        async def boom(channel, message_ts, text, files=None, progress_cb=None):
+        async def boom(channel, message_ts, text, files=None, progress_cb=None, mentioned=True):
             raise RuntimeError("kaboom")
 
         monkeypatch.setattr(d._claude, "handle_message", boom)
@@ -227,7 +289,7 @@ class TestStoppedSuppression:
     def test_stopped_thread_skips_normal_reply(self, monkeypatch):
         d = make_daemon(monkeypatch)
 
-        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None):
+        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None, mentioned=True):
             # Simulate the user having stopped this run mid-flight.
             d._claude._stopped.add(message_ts)
             return "partial reply that must NOT be posted"
@@ -248,7 +310,7 @@ class TestStoppedSuppression:
     def test_normal_run_still_posts(self, monkeypatch):
         d = make_daemon(monkeypatch)
 
-        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None):
+        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None, mentioned=True):
             return "normal reply"
 
         posted = []
@@ -269,7 +331,7 @@ class TestStoppedSuppression:
         from claude_handler import _Progress
         d = make_daemon(monkeypatch)
 
-        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None):
+        async def fake_handle_message(channel, message_ts, text, files=None, progress_cb=None, mentioned=True):
             await progress_cb(_Progress(live="working", summary="s", done=False, meta="1 tool · 5s"))
             return "the reply"
 
@@ -290,7 +352,7 @@ class TestStoppedSuppression:
         # the same thread_ts is not silently suppressed.
         d = make_daemon(monkeypatch)
 
-        async def boom(channel, message_ts, text, files=None, progress_cb=None):
+        async def boom(channel, message_ts, text, files=None, progress_cb=None, mentioned=True):
             d._claude._stopped.add(message_ts)
             raise RuntimeError("kaboom")
 
@@ -305,7 +367,7 @@ class TestStoppedSuppression:
         # (keyed on thread_ts, with a distinct trigger_ts).
         d = make_daemon(monkeypatch)
 
-        async def fake_reply(channel, thread_ts, text, files=None, progress_cb=None):
+        async def fake_reply(channel, thread_ts, text, files=None, progress_cb=None, mentioned=True):
             d._claude._stopped.add(thread_ts)
             return "partial reply that must NOT be posted"
 
