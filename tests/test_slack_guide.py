@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_handler import _SLACK_GUIDE
+from claude_handler import ClaudeHandler, _DIFF_PNG_TOOL, _PICKS_ALLOWED_NOTE, _SLACK_GUIDE
 
 ROOT = Path(__file__).resolve().parent.parent
 # One substring per feature; add a row when you add a feature (see CLAUDE.md).
@@ -42,3 +42,25 @@ def test_readme_and_projects_doc_link_the_guide():
 def test_claude_md_carries_the_same_commit_rule():
     text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
     assert "docs/slack-guide.md" in text and "same commit" in text
+
+
+class TestLeanPrompt:
+    def test_points_at_the_guide_without_inlining_it(self):
+        p = ClaudeHandler._FLOW_B_SYSTEM_PROMPT
+        assert str(_SLACK_GUIDE) in p and "answer from it" in p
+        assert "Start a thread" not in p                      # guide text is not inlined
+
+    def test_teaches_the_allowed_note_and_ask_vs_discuss(self):
+        p = ClaudeHandler._FLOW_B_SYSTEM_PROMPT
+        assert _PICKS_ALLOWED_NOTE in p
+        assert "not discuss or ask about it" in p
+        assert "do NOT start the task" in p
+
+    def test_keeps_the_hard_rules(self):
+        p = ClaudeHandler._FLOW_B_SYSTEM_PROMPT
+        assert "Never call mcp__claude-slack-bridge__ask_on_slack" in p
+        assert "Docker" in p and "claude-slack-bridge server" in p
+
+    def test_is_lean(self):
+        p = ClaudeHandler._FLOW_B_SYSTEM_PROMPT
+        assert len(p.replace(str(_DIFF_PNG_TOOL), "").replace(str(_SLACK_GUIDE), "")) <= 2300
