@@ -368,12 +368,16 @@ class SlackDaemon:
         text: str = event.get("text", "")
         raw_files: list[dict] = event.get("files") or []
         event_ts: str = event.get("ts", "")
+        mention_tag = f"<@{self._bot_user_id}>"
+        # Model/effort picks are honoured only in a message that @-mentions the
+        # bot — computed from the raw text, before the stripping below.
+        mentioned = mention_tag in text
 
         if thread_ts:
             # A thread reply needs no mention; drop a leading one (and spaces) so
             # "@bot /cmd …" or " /cmd …" (Slack blocks a bare "/cmd") reaches
             # Claude Code as a real /command.
-            text = text.lstrip().removeprefix(f"<@{self._bot_user_id}>").lstrip()
+            text = text.lstrip().removeprefix(mention_tag).lstrip()
 
         # Case 1: Threaded reply WITH a pending MCP session — forward to session.
         if thread_ts:
@@ -397,12 +401,13 @@ class SlackDaemon:
             if thread_ts in self._active_threads:
                 return
             asyncio.create_task(
-                self._handle_claude_thread_reply(channel, thread_ts, text, event_ts, raw_files)
+                self._handle_claude_thread_reply(
+                    channel, thread_ts, text, event_ts, raw_files, mentioned=mentioned
+                )
             )
             return
 
         # Case 3: Top-level message — only respond if the bot is mentioned.
-        mention_tag = f"<@{self._bot_user_id}>"
         if mention_tag not in text:
             return
 
@@ -413,7 +418,9 @@ class SlackDaemon:
         if message_ts in self._active_threads:
             return
         asyncio.create_task(
-            self._handle_claude_new_message(channel, message_ts, text, message_ts, raw_files)
+            self._handle_claude_new_message(
+                channel, message_ts, text, message_ts, raw_files, mentioned=mentioned
+            )
         )
 
     async def _handle_app_mention(self, event: dict[str, Any]) -> None:
@@ -495,7 +502,7 @@ class SlackDaemon:
 
     async def _handle_claude_new_message(
         self, channel: str, message_ts: str, text: str, trigger_ts: str,
-        raw_files: list[dict] | None = None,
+        raw_files: list[dict] | None = None, *, mentioned: bool = True,
     ) -> None:
         """Spawn Claude for a new top-level message and post the response as a thread reply."""
         self._active_threads.add(message_ts)
@@ -509,7 +516,7 @@ class SlackDaemon:
                 raw_files or [], message_ts, self._bot_token
             )
             response = await self._claude.handle_message(
-                channel, message_ts, text, files, progress_cb=reporter
+                channel, message_ts, text, files, progress_cb=reporter, mentioned=mentioned
             )
             if message_ts in self._claude._stopped:
                 logger.info("Run for %s was stopped; suppressing reply.", message_ts)
@@ -538,7 +545,7 @@ class SlackDaemon:
 
     async def _handle_claude_thread_reply(
         self, channel: str, thread_ts: str, text: str, trigger_ts: str,
-        raw_files: list[dict] | None = None,
+        raw_files: list[dict] | None = None, *, mentioned: bool = True,
     ) -> None:
         """Spawn Claude for a thread reply and post the response."""
         self._active_threads.add(thread_ts)
@@ -550,7 +557,7 @@ class SlackDaemon:
                 raw_files or [], thread_ts, self._bot_token
             )
             response = await self._claude.handle_thread_reply(
-                channel, thread_ts, text, files, progress_cb=reporter
+                channel, thread_ts, text, files, progress_cb=reporter, mentioned=mentioned
             )
             if thread_ts in self._claude._stopped:
                 logger.info("Run for %s was stopped; suppressing reply.", thread_ts)

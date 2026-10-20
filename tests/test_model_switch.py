@@ -10,7 +10,7 @@ import claude_handler
 import session_store
 from claude_handler import (
     ClaudeHandler, _MODEL_NAME_RE, _ProgressTracker, _model_context, _model_window,
-    _parse_model_markers,
+    _parse_pick_markers,
 )
 
 
@@ -21,7 +21,7 @@ class FakeSlack:
 
 
 class SpyHandler(ClaudeHandler):
-    """Scripted _run_claude: records (cmd, prompt), pops the next reply.
+    """Scripted _run_claude: records (cmd, prompt, effort label), pops the next reply.
 
     A callable reply is called with the handler (to fake a run's side effects).
     """
@@ -31,7 +31,7 @@ class SpyHandler(ClaudeHandler):
         self._scripted = list(replies)
 
     async def _run_claude(self, cmd, prompt, cwd=None, thread_ts=None, channel=None, progress_cb=None):
-        self.runs.append({"cmd": cmd, "prompt": prompt})
+        self.runs.append({"cmd": cmd, "prompt": prompt, "effort": self._effort_label.get(thread_ts, "")})
         reply = self._scripted.pop(0)
         return reply(self) if callable(reply) else reply
 
@@ -40,6 +40,7 @@ class SpyHandler(ClaudeHandler):
 def env(monkeypatch, tmp_path):
     """Isolated projects.json + sessions.json, CLAUDE_MODEL unset, --resume path available."""
     monkeypatch.delenv("CLAUDE_MODEL", raising=False)
+    monkeypatch.setattr(claude_handler, "_SETTINGS_MODEL", None)  # effort default from the model under test
     projects = tmp_path / "projects.json"
     monkeypatch.setattr(claude_handler, "PROJECTS_CONFIG", projects)
     jsonl = tmp_path / "sess.jsonl"
@@ -71,23 +72,31 @@ def system_prompt(cmd):
     return cmd[cmd.index("--append-system-prompt") + 1]
 
 
-class TestParseModelMarkers:
+class TestParsePickMarkers:
     def test_strips_marker_lines_and_lowercases(self):
-        text, picks = _parse_model_markers("Switching now.\n@@model Thread Fable\nBye.")
+        text, picks = _parse_pick_markers("Switching now.\n@@model Thread Fable\nBye.")
         assert text == "Switching now.\nBye."
-        assert picks == [("thread", "fable")]
+        assert picks == [("model", "thread", "fable")]
 
     def test_channel_default_and_backticked_marker(self):
-        text, picks = _parse_model_markers("`@@model channel default`")
+        text, picks = _parse_pick_markers("`@@model channel default`")
         assert text == ""
-        assert picks == [("channel", "default")]
+        assert picks == [("model", "channel", "default")]
 
     def test_no_marker_is_untouched(self):
-        assert _parse_model_markers("plain reply") == ("plain reply", [])
+        assert _parse_pick_markers("plain reply") == ("plain reply", [])
 
     def test_inline_mention_is_not_a_marker(self):
-        text, picks = _parse_model_markers("say @@model thread fable to switch")
+        text, picks = _parse_pick_markers("say @@model thread fable to switch")
         assert picks == [] and text.startswith("say @@model")
+
+    def test_effort_and_model_markers_in_order(self):
+        text, picks = _parse_pick_markers("@@effort thread XHIGH\n`@@model channel opus`\nok")
+        assert text == "ok"
+        assert picks == [("effort", "thread", "xhigh"), ("model", "channel", "opus")]
+
+    def test_unknown_kind_is_text(self):
+        assert _parse_pick_markers("@@speed thread fast") == ("@@speed thread fast", [])
 
 
 @pytest.mark.parametrize("name", [
@@ -149,6 +158,7 @@ class TestEffectiveModel:
     def test_resolved_config_carries_model_and_key(self, tmp_path, env):
         h = make(tmp_path, env, replies=[], mapping={"C1": str(tmp_path)})
         assert h._channel_id_to_project["C1"]["model"] is None
+        assert h._channel_id_to_project["C1"]["effort"] is None
         assert h._channel_id_to_project["C1"]["key"] == "C1"
 
     @pytest.mark.parametrize("bad", ["Fable5", "gpt-4", 5, ["opus"]])
@@ -211,18 +221,18 @@ class TestThreadSwitch:
     def test_marker_switches_and_reruns_once_on_resume(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=[MARK, "answer from fable"]), tmp_path)
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "use fable: do X"))
-        assert reply == "answer from fable"                       # first reply suppressed
+        assert reply.splitlines()[0] == "answer from fable"       # first reply suppressed
         assert len(h.runs) == 2
         assert model_flag(h.runs[0]["cmd"]) is None
         assert model_flag(h.runs[1]["cmd"]) == "fable"
         assert h.runs[1]["cmd"][h.runs[1]["cmd"].index("--resume") + 1] == "sid-1"
-        assert h.runs[1]["prompt"].startswith("use fable: do X\n\n[Bridge: the model pick is saved; this session runs on fable.")
+        assert h.runs[1]["prompt"].startswith("use fable: do X\n\n[Bridge: the pick is saved; this session runs on fable at high effort.")
         assert h._thread_model["T1"] == "fable"
         assert session_store.load(tmp_path / "sessions.json")["T1"]["model"] == "fable"
 
     def test_new_message_reruns_with_resume_of_minted_session(self, tmp_path, env):
         h = make(tmp_path, env, replies=[MARK, "fable here"])
-        assert asyncio.run(h.handle_message("C1", "T1", "use fable: do X")) == "fable here"
+        assert asyncio.run(h.handle_message("C1", "T1", "use fable: do X")).splitlines()[0] == "fable here"
         sid = h._sessions["T1"]
         assert "--session-id" in h.runs[0]["cmd"] and "--resume" not in h.runs[0]["cmd"]
         assert h.runs[1]["cmd"][h.runs[1]["cmd"].index("--resume") + 1] == sid
@@ -233,7 +243,7 @@ class TestThreadSwitch:
         # the task in the same message is answered by the re-run, even with no change.
         h = with_thread(make(tmp_path, env, replies=["@@model thread fable\nAlready on it.", "did X"]), tmp_path)
         h._thread_model["T1"] = "fable"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "use fable: do X")) == "did X"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "use fable: do X")).splitlines()[0] == "did X"
         assert [model_flag(r["cmd"]) for r in h.runs] == ["fable", "fable"]
 
     def test_markerless_reply_is_never_rerun_even_if_ctx_outgrew_channel_pick(self, tmp_path, env):
@@ -253,14 +263,14 @@ class TestThreadSwitch:
         h = with_thread(make(tmp_path, env, replies=["@@model thread default", "did X"],
                              mapping={"C1": {"path": str(tmp_path), "model": "fable"}}), tmp_path)
         h._thread_model["T1"] = "fable"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to default, then do X")) == "did X"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to default, then do X")).splitlines()[0] == "did X"
         assert [model_flag(r["cmd"]) for r in h.runs] == ["fable", "fable"]
         assert "T1" not in h._thread_model
 
     def test_default_clears_pick_and_reruns_without_flag(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model thread default", "back"]), tmp_path)
         h._thread_model["T1"] = "fable"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to default")) == "back"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to default")).splitlines()[0] == "back"
         assert "T1" not in h._thread_model
         assert session_store.load(tmp_path / "sessions.json")["T1"]["model"] is None
         assert model_flag(h.runs[1]["cmd"]) is None
@@ -268,14 +278,14 @@ class TestThreadSwitch:
 
     def test_marker_on_rerun_is_applied_but_not_rerun_again(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=[MARK, "@@model thread haiku\nok"]), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")) == "ok"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")).splitlines()[0] == "ok"
         assert len(h.runs) == 2
         assert h._thread_model["T1"] == "haiku"
 
     def test_retry_after_switch_uses_new_model(self, tmp_path, env):
         fail = "Sorry, I encountered an error processing your request."
         h = with_thread(make(tmp_path, env, replies=[MARK, fail, "ok"]), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")) == "ok"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")).splitlines()[0] == "ok"
         assert len(h.runs) == 3
         assert model_flag(h.runs[2]["cmd"]) == "fable" and "--resume" in h.runs[2]["cmd"]
 
@@ -297,14 +307,14 @@ class TestRefusals:
     def test_context_guard_allows_big_window_and_unknown_family(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model thread opus", "o", "@@model thread best", "b"]), tmp_path)
         h._thread_ctx["T1"] = 450_000
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")) == "o"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")) == "b"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")).splitlines()[0] == "o"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")).splitlines()[0] == "b"
         assert len(h.runs) == 4 and h._thread_model["T1"] == "best"
 
     def test_channel_pick_without_projects_entry_notes_user(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model channel fable\nDone."]), tmp_path)  # no mapping
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
-        assert reply == "Done.\nThis channel has no projects.json entry, so it can't hold a default model."
+        assert reply == "Done.\nThis channel has no projects.json entry, so it can't hold a default model or effort."
         assert len(h.runs) == 1
 
 
@@ -312,7 +322,7 @@ class TestChannelPick:
     def test_sets_model_on_string_entry_reloads_and_reruns(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model channel fable", "ok"],
                              mapping={"C1": str(tmp_path)}), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make fable the default")) == "ok"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make fable the default")).splitlines()[0] == "ok"
         assert json.loads(env.read_text()) == {"C1": {"path": str(tmp_path), "model": "fable"}}
         assert h._channel_id_to_project["C1"]["model"] == "fable"
         assert model_flag(h.runs[1]["cmd"]) == "fable"
@@ -334,9 +344,10 @@ class TestChannelPick:
         h = with_thread(make(tmp_path, env, replies=["@@model channel haiku\nDone.", "did X"],
                              mapping={"C1": str(tmp_path)}), tmp_path)
         h._thread_model["T1"] = "opus"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X")) == "did X"
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X"))
+        assert reply.splitlines()[0] == "did X"
         assert [model_flag(r["cmd"]) for r in h.runs] == ["opus", "opus"]  # this thread keeps its pick
-        assert "the model pick is saved; this session runs on opus." in h.runs[1]["prompt"]
+        assert "the pick is saved; this session runs on opus at xhigh effort." in h.runs[1]["prompt"]
         assert h._channel_id_to_project["C1"]["model"] == "haiku"  # still recorded for other threads
 
     def test_projects_json_keeps_file_mode_and_non_ascii(self, tmp_path, env):
@@ -377,8 +388,8 @@ class TestSwitchThatCannotRun:
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
         assert len(h.runs) == 3                                   # no further retry / scrape
         assert [model_flag(r["cmd"]) for r in h.runs[1:]] == ["claude-opus-9-9"] * 2
-        assert reply == "Couldn't run on claude-opus-9-9, so the switch was undone; " \
-                        "this thread stays on the default model.\n" + FAIL
+        assert reply == "Couldn't run on claude-opus-9-9 at xhigh effort, so the switch was undone; " \
+                        "this thread stays on the default model at high effort.\n" + FAIL
         assert "T1" not in h._thread_model
         assert session_store.load(tmp_path / "sessions.json")["T1"]["model"] is None
         assert h._sessions["T1"] == "sid-1"
@@ -391,7 +402,7 @@ class TestSwitchThatCannotRun:
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
         assert len(h.runs) == 3
         assert "T1" not in h._thread_model
-        assert reply.startswith("Couldn't run on claude-opus-9-9, so the switch was undone")
+        assert reply.startswith("Couldn't run on claude-opus-9-9 at xhigh effort, so the switch was undone")
 
     def test_reason_enriched_failure_is_retried_by_the_resume_policy(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=[FAIL + " (overloaded)", "ok"]), tmp_path)
@@ -404,7 +415,7 @@ class TestSwitchThatCannotRun:
         h._thread_model["T1"] = "opus"
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X"))
         assert len(h.runs) == 3                                   # no further retry / scrape
-        assert reply == "The model pick is saved, but the run after it failed; " \
+        assert reply == "The pick is saved, but the run after it failed; " \
                         "please send the message again.\n" + FAIL
         assert h._channel_id_to_project["C1"]["model"] == "haiku"
         assert h._thread_model["T1"] == "opus"
@@ -429,7 +440,9 @@ class TestChannelPickVsBigThread:
                              mapping={"C1": str(tmp_path)}), tmp_path)
         h._thread_ctx["T1"] = 450_000
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X"))
-        assert reply == "did X\nhaiku is now this channel's default, but this thread stays put: " \
+        assert reply == "did X\n🧠 Default model for this channel: haiku (was the default model) — say " \
+                        "\"back to the default model for this channel\" to undo.\n" \
+                        "haiku is now this channel's default, but this thread stays put: " \
                         "its context is ~450k tokens, more than haiku's 200k window."
         assert json.loads(env.read_text()) == {"C1": {"path": str(tmp_path), "model": "haiku"}}
         assert [model_flag(r["cmd"]) for r in h.runs] == [None, None]  # re-run answers the task

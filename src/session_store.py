@@ -16,6 +16,7 @@ Record shape per thread_ts::
         "in_flight": false,
         "pid": null,
         "model": "fable" | null,       # the thread's model pick
+        "effort": "xhigh" | null,      # the thread's effort pick
         "ctx_tokens": 450000 | null    # prompt size of the last finished run
     }
 
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 SESSIONS_PATH = Path(__file__).parent.parent / "data" / "sessions.json"
 
-# Sentinel so callers can distinguish "don't touch pid/model" from "set it to None".
+# Sentinel so callers can distinguish "don't touch pid/model/effort" from "set it to None".
 _UNSET: Any = object()
 
 
@@ -50,6 +51,7 @@ def _default_record() -> dict[str, Any]:
         "ctx_nudged": 0,   # highest severity band the agent has been nudged at
         "cum_cost": 0.0,   # unrounded USD spent across all messages in the thread
         "model": None,
+        "effort": None,
         "ctx_tokens": None,
     }
 
@@ -113,15 +115,16 @@ def upsert(
     ctx_nudged: "int | None" = None,
     cum_cost: "float | None" = None,
     model: Any = _UNSET,
+    effort: Any = _UNSET,
     ctx_tokens: int | None = None,
     path: Path | None = None,
 ) -> dict[str, dict]:
     """Merge the provided fields into ``thread_ts``'s record and persist.
 
     Only fields you pass are changed; omitted fields keep their stored value.
-    ``pid`` and ``model`` use a sentinel default so ``None`` can be written
-    explicitly (e.g. to clear a finished run or a model pick) while omitting
-    them leaves them untouched.
+    ``pid``, ``model`` and ``effort`` use a sentinel default so ``None`` can be
+    written explicitly (e.g. to clear a finished run or a model/effort pick)
+    while omitting them leaves them untouched.
 
     Returns the full updated map.
     """
@@ -148,6 +151,8 @@ def upsert(
         record["cum_cost"] = cum_cost
     if model is not _UNSET:
         record["model"] = model
+    if effort is not _UNSET:
+        record["effort"] = effort
     if ctx_tokens is not None:
         record["ctx_tokens"] = ctx_tokens
     data[thread_ts] = record

@@ -55,3 +55,12 @@ Apply the change without restarting the daemon:
 Reloads take effect for new threads immediately; an existing thread whose
 directory is unchanged keeps it, and a thread whose directory went missing
 re-resolves on its next message. See `docs/reloading-projects.md`.
+
+## Slack guide
+
+`docs/slack-guide.md` is the cheat sheet Slack users read, and what the bot
+reads to answer "how do I …" questions about itself. Any change to what users
+can say, type or see in Slack — picks, tags, markers, reactions, the status
+line, files — updates `docs/slack-guide.md` in the same commit.
+`tests/test_slack_guide.py` fails when the guide stops covering a feature the
+code supports; add a keyword there when you add a feature.
