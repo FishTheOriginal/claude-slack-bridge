@@ -40,6 +40,7 @@ class SpyHandler(ClaudeHandler):
 def env(monkeypatch, tmp_path):
     """Isolated projects.json + sessions.json, CLAUDE_MODEL unset, --resume path available."""
     monkeypatch.delenv("CLAUDE_MODEL", raising=False)
+    monkeypatch.setattr(claude_handler, "_SETTINGS_MODEL", None)  # effort default from the model under test
     projects = tmp_path / "projects.json"
     monkeypatch.setattr(claude_handler, "PROJECTS_CONFIG", projects)
     jsonl = tmp_path / "sess.jsonl"
@@ -225,7 +226,7 @@ class TestThreadSwitch:
         assert model_flag(h.runs[0]["cmd"]) is None
         assert model_flag(h.runs[1]["cmd"]) == "fable"
         assert h.runs[1]["cmd"][h.runs[1]["cmd"].index("--resume") + 1] == "sid-1"
-        assert h.runs[1]["prompt"].startswith("use fable: do X\n\n[Bridge: the model pick is saved; this session runs on fable.")
+        assert h.runs[1]["prompt"].startswith("use fable: do X\n\n[Bridge: the pick is saved; this session runs on fable at high effort.")
         assert h._thread_model["T1"] == "fable"
         assert session_store.load(tmp_path / "sessions.json")["T1"]["model"] == "fable"
 
@@ -345,7 +346,7 @@ class TestChannelPick:
         h._thread_model["T1"] = "opus"
         assert asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X")) == "did X"
         assert [model_flag(r["cmd"]) for r in h.runs] == ["opus", "opus"]  # this thread keeps its pick
-        assert "the model pick is saved; this session runs on opus." in h.runs[1]["prompt"]
+        assert "the pick is saved; this session runs on opus at xhigh effort." in h.runs[1]["prompt"]
         assert h._channel_id_to_project["C1"]["model"] == "haiku"  # still recorded for other threads
 
     def test_projects_json_keeps_file_mode_and_non_ascii(self, tmp_path, env):
@@ -386,8 +387,8 @@ class TestSwitchThatCannotRun:
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
         assert len(h.runs) == 3                                   # no further retry / scrape
         assert [model_flag(r["cmd"]) for r in h.runs[1:]] == ["claude-opus-9-9"] * 2
-        assert reply == "Couldn't run on claude-opus-9-9, so the switch was undone; " \
-                        "this thread stays on the default model.\n" + FAIL
+        assert reply == "Couldn't run on claude-opus-9-9 at xhigh effort, so the switch was undone; " \
+                        "this thread stays on the default model at high effort.\n" + FAIL
         assert "T1" not in h._thread_model
         assert session_store.load(tmp_path / "sessions.json")["T1"]["model"] is None
         assert h._sessions["T1"] == "sid-1"
@@ -400,7 +401,7 @@ class TestSwitchThatCannotRun:
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
         assert len(h.runs) == 3
         assert "T1" not in h._thread_model
-        assert reply.startswith("Couldn't run on claude-opus-9-9, so the switch was undone")
+        assert reply.startswith("Couldn't run on claude-opus-9-9 at xhigh effort, so the switch was undone")
 
     def test_reason_enriched_failure_is_retried_by_the_resume_policy(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=[FAIL + " (overloaded)", "ok"]), tmp_path)
@@ -413,7 +414,7 @@ class TestSwitchThatCannotRun:
         h._thread_model["T1"] = "opus"
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X"))
         assert len(h.runs) == 3                                   # no further retry / scrape
-        assert reply == "The model pick is saved, but the run after it failed; " \
+        assert reply == "The pick is saved, but the run after it failed; " \
                         "please send the message again.\n" + FAIL
         assert h._channel_id_to_project["C1"]["model"] == "haiku"
         assert h._thread_model["T1"] == "opus"

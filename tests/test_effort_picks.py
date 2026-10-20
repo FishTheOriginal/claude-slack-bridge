@@ -24,7 +24,7 @@ def test_valid_effort_names(name):
     assert _EFFORT_NAME_RE.match(name)
 
 
-@pytest.mark.parametrize("name", ["High", "auto", "ultra", "", "x-high", "high "])
+@pytest.mark.parametrize("name", ["High", "auto", "ultra", "", "x-high", "high ", "high\n"])
 def test_invalid_effort_names(name):
     assert not _EFFORT_NAME_RE.match(name)
 
@@ -157,3 +157,142 @@ class TestRestore:
         h = ClaudeHandler(FakeSlack(), store_path=store)
         asyncio.run(h.initialize())
         assert h._thread_effort == {"T1": "xhigh"}
+
+
+class TestEffectiveEffort:
+    def test_precedence_tag_thread_channel_default(self, tmp_path, env):
+        h = make(tmp_path, env, replies=[], mapping={"C1": {"path": str(tmp_path), "effort": "low"}})
+        assert h._effective_effort("T1", "C1", "fable") == ("low", "channel")
+        h._thread_effort["T1"] = "xhigh"
+        assert h._effective_effort("T1", "C1", "fable") == ("xhigh", "thread")
+        assert h._effective_effort("T1", "C1", "fable", once="max") == ("max", "tag")
+        assert h._effective_effort("T2", "C_OTHER", "fable") == ("high", "default")
+        assert h._effective_effort("T2", "C_OTHER", "opus[1m]") == ("xhigh", "default")
+
+    def test_no_model_uses_settings_model_family_then_default(self, tmp_path, env, monkeypatch):
+        h = make(tmp_path, env, replies=[])
+        assert h._effective_effort("T1", "C1", None) == ("high", "default")
+        monkeypatch.setattr(claude_handler, "_SETTINGS_MODEL", "claude-opus-5-5[1m]")
+        assert h._effective_effort("T1", "C1", None) == ("xhigh", "default")
+        monkeypatch.setattr(claude_handler, "_MODEL_EFFORT", {"fable": "high"})
+        assert h._effective_effort("T1", "C1", None) == (None, "")
+
+
+class TestBuildCmdAndPrompt:
+    def test_effort_flag_and_runs_on_sentence(self):
+        cmd = ClaudeHandler._build_cmd(resume="sid", model="fable", effort="high")
+        assert effort_flag(cmd) == "high"
+        assert cmd.index("--effort") == cmd.index("--model") + 2
+        assert system_prompt(cmd).endswith("This session currently runs on: fable at high effort.")
+
+    def test_no_effort_means_no_flag(self):
+        cmd = ClaudeHandler._build_cmd(session_id="sid", effort=None)
+        assert "--effort" not in cmd
+        assert system_prompt(cmd).endswith("This session currently runs on: the default model.")
+
+    def test_prompt_teaches_effort_marker_and_subagent_lever(self):
+        p = ClaudeHandler._FLOW_B_SYSTEM_PROMPT
+        assert "'@@effort thread <level>'" in p and "'@@effort channel <level>'" in p
+        assert "max is for a thread only, never a channel default" in p
+        assert "pass effort 'lower'" in p and "'higher'" in p
+        assert "never lower the effort on multi-step work" in p
+
+
+class TestEveryRunCarriesEffort:
+    def test_new_thread_resume_and_scrape(self, tmp_path, env):
+        h = make(tmp_path, env, replies=["a", "b", "c"],
+                 mapping={"C1": {"path": str(tmp_path), "effort": "medium"}})
+        asyncio.run(h.handle_message("C1", "T1", "hi"))
+        assert effort_flag(h.runs[0]["cmd"]) == "medium" and "--session-id" in h.runs[0]["cmd"]
+        with_thread(h, tmp_path)
+        h._thread_effort["T1"] = "xhigh"
+        asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
+        assert effort_flag(h.runs[1]["cmd"]) == "xhigh" and "--resume" in h.runs[1]["cmd"]
+        h._thread_config["T9"] = (str(tmp_path), None)    # no session -> scrape path
+        asyncio.run(h.handle_thread_reply("C1", "T9", "hi"))
+        assert effort_flag(h.runs[2]["cmd"]) == "medium" and "--session-id" in h.runs[2]["cmd"]
+
+    def test_spawn_log_names_model_effort_and_source(self, tmp_path, env, caplog):
+        h = make(tmp_path, env, replies=["ok"], mapping={"C1": {"path": str(tmp_path), "model": "fable"}})
+        with caplog.at_level("INFO", logger="claude_handler"):
+            asyncio.run(h.handle_message("C1", "T1", "hi"))
+        assert "model=fable effort=high (default)" in caplog.text
+
+
+class TestChildEnv:
+    def test_effort_env_popped_and_relative_effort_enabled(self, tmp_path, monkeypatch):
+        from test_claude_handler import FakeProcess
+        monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "xhigh")
+        seen = {}
+
+        async def _create(*args, **kwargs):
+            seen["env"] = kwargs["env"]
+            return FakeProcess([json.dumps({"type": "result", "result": "hi"}).encode() + b"\n"])
+        monkeypatch.setattr("claude_handler.asyncio.create_subprocess_exec", _create)
+        h = ClaudeHandler(FakeSlack(), store_path=tmp_path / "sessions.json")
+        assert asyncio.run(h._run_claude(["claude"], "p", cwd=None, thread_ts="T1")) == "hi"
+        assert "CLAUDE_CODE_EFFORT_LEVEL" not in seen["env"]
+        assert seen["env"]["CLAUDE_CODE_SNAPPY_PELICAN"] == "1"
+
+
+class TestPickReruns:
+    def test_model_and_effort_in_one_message_rerun_once_with_both_flags(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@model thread fable\n@@effort thread xhigh\nOn it.", "did X"]), tmp_path)
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "use fable at xhigh for this thread, then do X")) == "did X"
+        assert len(h.runs) == 2
+        assert (model_flag(h.runs[1]["cmd"]), effort_flag(h.runs[1]["cmd"])) == ("fable", "xhigh")
+        assert "[Bridge: the pick is saved; this session runs on fable at xhigh effort." in h.runs[1]["prompt"]
+
+    def test_model_switch_keeps_thread_effort_pick(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@model thread opus", "ok"]), tmp_path)
+        h._thread_effort["T1"] = "low"
+        asyncio.run(h.handle_thread_reply("C1", "T1", "switch to opus"))
+        assert [effort_flag(r["cmd"]) for r in h.runs] == ["low", "low"]
+
+    def test_model_switch_without_pick_reresolves_family_default(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@model thread opus", "ok"]), tmp_path)
+        h._thread_model["T1"] = "fable"
+        asyncio.run(h.handle_thread_reply("C1", "T1", "switch to opus"))
+        assert [effort_flag(r["cmd"]) for r in h.runs] == ["high", "xhigh"]
+        assert "runs on opus at xhigh effort." in h.runs[1]["prompt"]
+
+    def test_channel_effort_pick_is_shadowed_by_thread_pick(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@effort channel low\nDone.", "did X"],
+                             mapping={"C1": str(tmp_path)}), tmp_path)
+        h._thread_effort["T1"] = "xhigh"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make low the channel default, then do X")) == "did X"
+        assert [effort_flag(r["cmd"]) for r in h.runs] == ["xhigh", "xhigh"]
+        assert h._channel_effort("C1") == "low"
+
+    def test_refused_effort_with_accepted_model_still_reruns_once(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@model thread fable\n@@effort thread ultra", "ok"]), tmp_path)
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
+        assert reply == "ok\n`ultra` isn't an effort level. Use low, medium, high, xhigh or max."
+        assert len(h.runs) == 2 and h._thread_model["T1"] == "fable" and "T1" not in h._thread_effort
+
+
+FAIL = "Sorry, I encountered an error processing your request."
+
+
+class TestEffortPickThatCannotRun:
+    def test_rerun_failing_twice_undoes_thread_effort(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@effort thread max", FAIL, FAIL]), tmp_path)
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
+        assert len(h.runs) == 3
+        assert reply == "Couldn't run on the default model at max effort, so the switch was undone; " \
+                        "this thread stays on the default model at high effort.\n" + FAIL
+        assert "T1" not in h._thread_effort
+        assert session_store.load(tmp_path / "sessions.json")["T1"]["effort"] is None
+
+    def test_rerun_failing_twice_undoes_channel_effort(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@effort channel low", FAIL, FAIL],
+                             mapping={"C1": str(tmp_path)}), tmp_path)
+        asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
+        assert json.loads(env.read_text()) == {"C1": str(tmp_path)}
+        assert h._channel_effort("C1") is None
+
+    def test_failed_rerun_on_unchanged_effort_keeps_the_pick(self, tmp_path, env):
+        h = with_thread(make(tmp_path, env, replies=["@@effort thread high", FAIL, FAIL]), tmp_path)
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "use high for this thread"))
+        assert reply == "The pick is saved, but the run after it failed; please send the message again.\n" + FAIL
+        assert h._thread_effort["T1"] == "high"

@@ -141,7 +141,7 @@ _PICK_MARKER_RE = re.compile(r"^\s*`?@@(model|effort)\s+(thread|channel)\s+([^\s
 # Model names the claude CLI accepts for --model: aliases or full ids, optional [1m].
 _MODEL_NAME_RE = re.compile(r"^(?:opus|sonnet|haiku|fable|best|opusplan|claude-[a-z0-9.-]+)(?:\[1m\])?$")
 # Reasoning-effort levels the claude CLI accepts for --effort; ``max`` is thread/message-only.
-_EFFORT_NAME_RE = re.compile(r"^(low|medium|high|xhigh|max)$")
+_EFFORT_NAME_RE = re.compile(r"^(low|medium|high|xhigh|max)\Z")
 
 # A claude -p run that failed transiently (CLI missing, non-zero rc, or no
 # result event) returns one of these fixed user-facing strings from
@@ -263,9 +263,9 @@ _PROJECTS_UNWRITABLE = (
     "Couldn't update projects.json (it isn't valid JSON or can't be written), so the "
     "channel default is unchanged."
 )
-_SWITCH_FAILED = "Couldn't run on {model}, so the switch was undone; this thread stays on {old}."
-_RERUN_FAILED = "The model pick is saved, but the run after it failed; please send the message again."
-_SWITCH_NOTE = "\n\n[Bridge: the model pick is saved; this session runs on {model}. Now answer the message above.]"
+_SWITCH_FAILED = "Couldn't run on {new}, so the switch was undone; this thread stays on {old}."
+_RERUN_FAILED = "The pick is saved, but the run after it failed; please send the message again."
+_SWITCH_NOTE = "\n\n[Bridge: the pick is saved; this session runs on {runs_on}. Now answer the message above.]"
 
 # Prepended to a reply produced by the scrape fallback, so the user knows the
 # thread's session was replaced and only the Slack messages carried over.
@@ -324,6 +324,12 @@ def _parse_pick_markers(reply: str) -> tuple[str, list[tuple[str, str, str]]]:
 def _join_notes(text: str, notes: list[str]) -> str:
     """*text* followed by one line per bridge note; unchanged when there are none."""
     return "\n".join([text, *notes]).strip() if notes else text
+
+
+def _runs_on(model: str | None, effort: str | None) -> str:
+    """What a run runs on, for the prompt and notes: ``fable at high effort``."""
+    name = model or "the default model"
+    return f"{name} at {effort} effort" if effort else name
 
 
 def _resolve_dynamic_worktree(default_path: str, label: str) -> str | None:
@@ -1573,6 +1579,26 @@ class ClaudeHandler:
             or None
         )
 
+    def _effective_effort(
+        self, thread_ts: str, channel: str, model: str | None, once: str | None = None,
+    ) -> tuple[str | None, str]:
+        """The ``--effort`` for this run and where it came from.
+
+        One-off tag → thread pick → channel pick → *model*'s family default
+        (settings.json's model when there's no ``--model``). Returns
+        ``(level, "tag"|"thread"|"channel"|"default")``, or ``(None, "")`` when
+        the defaults table has nothing for the model.
+        """
+        for level, source in (
+            (once, "tag"),
+            (self._thread_effort.get(thread_ts), "thread"),
+            (self._channel_effort(channel), "channel"),
+            (_model_effort_default(model or _SETTINGS_MODEL), "default"),
+        ):
+            if level:
+                return level, source
+        return None, ""
+
     def _channel_model(self, channel: str) -> str | None:
         return (self._channel_id_to_project.get(channel) or {}).get("model")
 
@@ -1601,35 +1627,48 @@ class ClaudeHandler:
     async def _run_session(
         self, prompt: str, *, session_id: str, resume: bool, plugin_dir: str | None,
         cwd: str | None, thread_ts: str, channel: str, progress_cb: ProgressCb | None,
+        effort_once: str | None = None,
     ) -> str:
-        """Run *prompt* on the thread's effective model, applying ``@@model`` picks.
+        """Run *prompt* on the thread's model and effort, applying ``@@model`` / ``@@effort`` picks.
 
         A reply that records a pick only acknowledged it (the system prompt says
         so), so it is dropped and the same message is re-run once on the same
-        session with the — possibly unchanged — effective ``--model``; markers on
-        the re-run are applied but never re-run again. Notes on refused picks
-        are kept either way. A re-run that fails twice undoes a pick that changed
-        the model, so a model the CLI can't run (e.g. a made-up ``claude-…`` id)
-        can't lock the thread.
+        session with the — possibly unchanged — effective ``--model`` and
+        ``--effort``; markers on the re-run are applied but never re-run again.
+        Notes on refused picks are kept either way. A re-run that fails twice
+        undoes a pick that changed the model or effort, so a model the CLI can't
+        run (e.g. a made-up ``claude-…`` id) can't lock the thread.
         """
         model = self._effective_model(thread_ts, channel)
+        effort, source = self._effective_effort(thread_ts, channel, model, effort_once)
         if resume:
-            cmd = self._build_cmd(resume=session_id, plugin_dir=plugin_dir, model=model)
+            cmd = self._build_cmd(resume=session_id, plugin_dir=plugin_dir, model=model, effort=effort)
         else:
-            cmd = self._build_cmd(session_id=session_id, plugin_dir=plugin_dir, model=model)
+            cmd = self._build_cmd(session_id=session_id, plugin_dir=plugin_dir, model=model, effort=effort)
+        logger.info(
+            "Thread %s: model=%s effort=%s (%s)",
+            thread_ts, model or "default", effort or "none", source or "none",
+        )
         reply = await self._run_claude(
             cmd, prompt, cwd=cwd, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
         )
         prev_thread, prev_channel = self._thread_model.get(thread_ts), self._channel_model(channel)
+        prev_thread_effort = self._thread_effort.get(thread_ts)
+        prev_channel_effort = self._channel_effort(channel)
         text, notes, picked = await self._apply_pick_markers(reply, thread_ts, channel)
         if not picked:
             return _join_notes(text, notes)
         # The old run only acknowledged the pick; answer the same message after it.
         new_model = self._effective_model(thread_ts, channel)
-        logger.info("Thread %s picked a model (%s → %s); re-running.", thread_ts, model, new_model)
-        cmd = self._build_cmd(resume=session_id, plugin_dir=plugin_dir, model=new_model)
-        prompt += _SWITCH_NOTE.format(model=new_model or "the default model")
+        new_effort, new_source = self._effective_effort(thread_ts, channel, new_model, effort_once)
+        logger.info("Thread %s recorded a pick; re-running.", thread_ts)
+        cmd = self._build_cmd(resume=session_id, plugin_dir=plugin_dir, model=new_model, effort=new_effort)
+        prompt += _SWITCH_NOTE.format(runs_on=_runs_on(new_model, new_effort))
         for _ in range(2):  # retry once: a transient failure shouldn't undo a good pick
+            logger.info(
+                "Thread %s: model=%s effort=%s (%s)",
+                thread_ts, new_model or "default", new_effort or "none", new_source or "none",
+            )
             reply = await self._run_claude(
                 cmd, prompt, cwd=cwd, thread_ts=thread_ts, channel=channel,
                 progress_cb=progress_cb,
@@ -1638,16 +1677,20 @@ class ClaudeHandler:
                 text, more, _ = await self._apply_pick_markers(reply, thread_ts, channel)
                 return _join_notes(text, notes + more)
         # The bridge note goes first, so the resume policy doesn't retry this reply.
-        if new_model == model:
+        if (new_model, new_effort) == (model, effort):
             return _join_notes(_RERUN_FAILED + "\n" + reply, notes)
-        logger.warning("Thread %s can't run on %s; undoing the switch.", thread_ts, new_model)
+        logger.warning(
+            "Thread %s can't run on %s; undoing the switch.", thread_ts, _runs_on(new_model, new_effort),
+        )
         if self._thread_model.get(thread_ts) != prev_thread:
             self._set_thread_model(thread_ts, prev_thread)
         if self._channel_model(channel) != prev_channel:
             await self._set_channel_field(channel, "model", prev_channel)
-        failed = _SWITCH_FAILED.format(
-            model=new_model or "the default model", old=model or "the default model",
-        )
+        if self._thread_effort.get(thread_ts) != prev_thread_effort:
+            self._set_thread_effort(thread_ts, prev_thread_effort)
+        if self._channel_effort(channel) != prev_channel_effort:
+            await self._set_channel_field(channel, "effort", prev_channel_effort)
+        failed = _SWITCH_FAILED.format(new=_runs_on(new_model, new_effort), old=_runs_on(model, effort))
         return _join_notes(failed + "\n" + reply, notes)
 
     async def _apply_pick_markers(
@@ -1973,6 +2016,22 @@ class ClaudeHandler:
         "marker line is removed from the posted reply. If the user asks for the model "
         "this session already runs on, there is nothing to switch — just do what they "
         "asked."
+        " The user can likewise pick the reasoning effort for this thread or for the whole "
+        "channel in plain words (e.g. 'use xhigh for this thread', 'think harder from now "
+        "on', 'make high this channel's default effort', 'back to the default effort', "
+        "...). When they do, reply with ONLY a marker line — '@@effort thread <level>' or "
+        "'@@effort channel <level>', or '@@effort thread default' / '@@effort channel "
+        "default' to clear a pick — plus at most one short sentence, and do NOT start on "
+        "the task: the bridge records the pick and re-sends the same message at the new "
+        "effort. <level> is low, medium, high, xhigh or max; max is for a thread only, "
+        "never a channel default. A model pick and an effort pick in one message take one "
+        "marker line each. If the user asks for the effort this session already runs at, "
+        "there is nothing to switch — just do what they asked."
+        " When delegating with the Agent tool, pass effort 'lower' for a mechanical, "
+        "self-checkable brief (bounded search, grep-and-report, fetch-and-summarize) and "
+        "'higher' for one well-specified piece that needs more reasoning (planning, "
+        "design, hard review); omit it otherwise, and never lower the effort on multi-step "
+        "work — the extra turns cost more than the saved tokens."
     )
 
     @staticmethod
@@ -1981,16 +2040,17 @@ class ClaudeHandler:
         resume: str | None = None,
         plugin_dir: str | None = None,
         model: str | None = None,
+        effort: str | None = None,
     ) -> list[str]:
         # stream-json + --verbose makes the CLI emit one event per line on
         # stdout (system/init, assistant text, thinking, tool_use,
         # tool_result, result). We log each event as it arrives so Docker
         # captures Claude's full trace, not just the final reply.
-        # The prompt names the session's model so Claude can tell a no-op
-        # "use <current model>" from a real switch.
+        # The prompt names the session's model and effort so Claude can tell a
+        # no-op "use <current model/effort>" from a real switch.
         system_prompt = (
             ClaudeHandler._FLOW_B_SYSTEM_PROMPT
-            + f" This session currently runs on: {model or 'the default model'}."
+            + f" This session currently runs on: {_runs_on(model, effort)}."
         )
         cmd = [
             "claude", "-p",
@@ -2001,6 +2061,8 @@ class ClaudeHandler:
         ]
         if model:
             cmd.extend(["--model", model])
+        if effort:
+            cmd.extend(["--effort", effort])
         if plugin_dir:
             cmd.extend(["--plugin-dir", plugin_dir])
         if session_id:
@@ -2027,6 +2089,11 @@ class ClaudeHandler:
         # A prompt-injection attack could otherwise instruct Claude to exfiltrate them.
         for _key in ("CLAUDECODE", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "ANTHROPIC_API_KEY"):
             env.pop(_key, None)
+        # CLAUDE_CODE_EFFORT_LEVEL beats --effort and removes the Agent tool's effort knob.
+        env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
+        # Unlocks the Agent tool's relative `effort: lower|higher`; harmless if a
+        # future CLI drops the flag.
+        env["CLAUDE_CODE_SNAPPY_PELICAN"] = "1"
 
         logger.debug("claude spawn: cwd=%s cmd=%s prompt=%r", cwd, cmd, prompt[:500])
 
