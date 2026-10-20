@@ -118,3 +118,11 @@ class TestSystemPromptDocumentsMarker:
         # Phone-version renderer is named by an absolute path that exists.
         assert str(_DIFF_PNG_TOOL) in prompt
         assert _DIFF_PNG_TOOL.is_absolute() and _DIFF_PNG_TOOL.is_file()
+
+class TestSystemPromptTurnLifetime:
+    def test_every_spawn_tells_claude_to_wait_on_launched_work(self):
+        cmd = ClaudeHandler._build_cmd(session_id="s1")
+        prompt = cmd[cmd.index("--append-system-prompt") + 1]
+        assert prompt.startswith(ClaudeHandler._FLOW_B_SYSTEM_PROMPT)
+        assert ClaudeHandler._TURN_LIFETIME_RULE in prompt
+        assert "Never end your turn while work you launched is still running" in prompt

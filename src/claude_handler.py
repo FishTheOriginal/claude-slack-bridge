@@ -1864,6 +1864,19 @@ class ClaudeHandler:
         "asked."
     )
 
+    # `claude -p` exits when the turn ends and takes every process it started
+    # with it — background shell jobs and sub-agents too — so a turn must
+    # outlive all the work it launched.
+    _TURN_LIFETIME_RULE = (
+        "Nothing outlives your turn: when it ends, this Claude process exits and "
+        "every process it started dies with it, background shell jobs and "
+        "sub-agents included. Never end your turn while work you launched is "
+        "still running: wait on every agent and long job until it has finished "
+        "(run agents in the foreground, or block on background ones until they "
+        "report completed; if a wait times out while the job is still running, "
+        "wait again), then reply."
+    )
+
     @staticmethod
     def _build_cmd(
         session_id: str | None = None,
@@ -1879,6 +1892,7 @@ class ClaudeHandler:
         # "use <current model>" from a real switch.
         system_prompt = (
             ClaudeHandler._FLOW_B_SYSTEM_PROMPT
+            + " " + ClaudeHandler._TURN_LIFETIME_RULE
             + f" This session currently runs on: {model or 'the default model'}."
         )
         cmd = [
