@@ -15,5 +15,13 @@
     "mythos": {"in": 10, "out": 50},
     "opus": {"in": 4, "out": 20},
     "sonnet": {"in": 2, "out": 10}
+  },
+  "_effort_comment": "Default reasoning effort per model family, used when neither the message tag, the thread nor the channel picks one (low|medium|high|xhigh; max is thread/message-only and is ignored here). Keys matched as substrings of the model id; 'default' when no key matches.",
+  "effort": {
+    "fable": "high",
+    "opus": "xhigh",
+    "sonnet": "high",
+    "haiku": "medium",
+    "default": "high"
   }
 }

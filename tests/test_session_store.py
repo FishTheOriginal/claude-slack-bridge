@@ -67,7 +67,7 @@ class TestUpsert:
             "session_id": "s1", "cwd": "/c",
             "plugin_dir": None, "in_flight": False, "pid": None, "channel": None,
             "ctx_pct": None, "ctx_nudged": 0, "cum_cost": 0.0,
-            "model": None, "ctx_tokens": None,
+            "model": None, "effort": None, "ctx_tokens": None,
         }
 
     def test_cum_cost_accumulates_and_persists(self, tmp_path):
@@ -110,6 +110,12 @@ class TestUpsert:
         assert session_store.upsert("T1", model="fable", path=path)["T1"]["model"] == "fable"
         assert session_store.upsert("T1", in_flight=True, path=path)["T1"]["model"] == "fable"  # untouched
         assert session_store.upsert("T1", model=None, path=path)["T1"]["model"] is None       # cleared
+
+    def test_effort_set_kept_and_cleared_with_sentinel(self, tmp_path):
+        path = _p(tmp_path)
+        assert session_store.upsert("T1", effort="xhigh", path=path)["T1"]["effort"] == "xhigh"
+        assert session_store.upsert("T1", in_flight=True, path=path)["T1"]["effort"] == "xhigh"  # untouched
+        assert session_store.upsert("T1", effort=None, path=path)["T1"]["effort"] is None       # cleared
 
     def test_can_store_ctx_tokens(self, tmp_path):
         path = _p(tmp_path)

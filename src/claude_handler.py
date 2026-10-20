@@ -137,6 +137,8 @@ _SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MODEL_MARKER_RE = re.compile(r"^\s*`?@@model\s+(thread|channel)\s+([^\s`]+)`?\s*$", re.IGNORECASE)
 # Model names the claude CLI accepts for --model: aliases or full ids, optional [1m].
 _MODEL_NAME_RE = re.compile(r"^(?:opus|sonnet|haiku|fable|best|opusplan|claude-[a-z0-9.-]+)(?:\[1m\])?$")
+# Reasoning-effort levels the claude CLI accepts for --effort; ``max`` is thread/message-only.
+_EFFORT_NAME_RE = re.compile(r"^(low|medium|high|xhigh|max)$")
 
 # A claude -p run that failed transiently (CLI missing, non-zero rc, or no
 # result event) returns one of these fixed user-facing strings from
@@ -621,6 +623,13 @@ _BUILTIN_MODEL_PRICES = {
 }
 
 
+# Default reasoning effort by model substring ("default" when no key matches);
+# fallback when the file has no usable "effort" table.
+_BUILTIN_MODEL_EFFORT: dict[str, str] = {
+    "fable": "high", "opus": "xhigh", "sonnet": "high", "haiku": "medium", "default": "high",
+}
+
+
 def _load_model_context() -> tuple[dict[str, int], int]:
     """Return (window-by-substring, default) from model_context.json, or built-ins."""
     try:
@@ -652,8 +661,51 @@ def _load_model_prices() -> dict[str, tuple[float, float]]:
     return dict(_BUILTIN_MODEL_PRICES)
 
 
+def _load_model_effort() -> dict[str, str]:
+    """Return {substring: effort} from model_context.json, or built-ins.
+
+    Values are lower-cased; one that isn't low|medium|high|xhigh (``max`` is
+    thread/message-only) is dropped with a warning.
+    """
+    try:
+        with open(_MODEL_CONTEXT_CONFIG) as f:
+            cfg = json.load(f)
+        effort = {}
+        for k, v in (cfg.get("effort") or {}).items():
+            level = str(v).lower()
+            if _EFFORT_NAME_RE.match(level) and level != "max":
+                effort[str(k).lower()] = level
+            else:
+                logger.warning("model_context.json effort %r: %r is not low|medium|high|xhigh — ignored.", k, v)
+        if effort:
+            return effort
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning("model_context.json effort unusable (%s) — using built-ins.", exc)
+    return dict(_BUILTIN_MODEL_EFFORT)
+
+
+# Claude Code's user settings; its "model" is what the CLI runs when the bridge
+# passes no --model, so it picks the family effort default in that case.
+_CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
+
+
+def _load_settings_model(path: Path | None = None) -> str | None:
+    """The non-empty ``model`` string in Claude Code's settings.json, else None."""
+    path = path or _CLAUDE_SETTINGS
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.debug("%s has no usable model (%s).", path, exc)
+        return None
+    model = cfg.get("model") if isinstance(cfg, dict) else None
+    return model if isinstance(model, str) and model else None
+
+
 _MODEL_CONTEXT, _DEFAULT_CONTEXT = _load_model_context()
 _MODEL_PRICES = _load_model_prices()
+_MODEL_EFFORT = _load_model_effort()
+_SETTINGS_MODEL = _load_settings_model()
 
 
 def _fmt_tokens(n: int) -> str:
@@ -690,6 +742,15 @@ def _model_price(model: str) -> "tuple[float, float] | None":
         if key in m:
             return price
     return None
+
+
+def _model_effort_default(model: str | None) -> str | None:
+    """Default effort for *model* by family substring, else the table's "default" (None if absent)."""
+    m = (model or "").lower()
+    for key, level in _MODEL_EFFORT.items():
+        if key != "default" and key in m:
+            return level
+    return _MODEL_EFFORT.get("default")
 
 
 def _estimate_cost(model: str, tok_in: int, tok_out: int, cache_r: int, cache_c: int) -> "float | None":
