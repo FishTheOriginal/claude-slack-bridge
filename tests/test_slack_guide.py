@@ -55,6 +55,7 @@ class TestLeanPrompt:
         assert _PICKS_ALLOWED_NOTE in p
         assert "not discuss or ask about it" in p
         assert "do NOT start the task" in p
+        assert "without the note, switch nothing (no marker) and say it needs an @-mention" in p
 
     def test_keeps_the_hard_rules(self):
         p = ClaudeHandler._FLOW_B_SYSTEM_PROMPT
