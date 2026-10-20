@@ -5,7 +5,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import claude_handler
-from claude_handler import ClaudeHandler
+from claude_handler import _PICKS_ALLOWED_NOTE, ClaudeHandler
+
+ALLOWED = "\n\n" + _PICKS_ALLOWED_NOTE
 
 
 def _handler() -> ClaudeHandler:
@@ -36,7 +38,7 @@ class TestHandleMessageInjectsAttachments:
         assert captured["prompt"] == (
             "look at this\n\n[User attached: "
             "/tmp/slack-bridge/in/T-1/diagram.png (image/png)]"
-        )
+        ) + ALLOWED
 
     def test_new_message_without_files_prompt_unchanged(self):
         h = _handler()
@@ -48,7 +50,7 @@ class TestHandleMessageInjectsAttachments:
 
         h._run_claude = fake_run  # type: ignore[assignment]
         asyncio.run(h.handle_message("C1", "T-2", "plain text"))
-        assert captured["prompt"] == "plain text"
+        assert captured["prompt"] == "plain text" + ALLOWED
 
 
 class TestHandleThreadReplyInjectsAttachments:
@@ -74,7 +76,7 @@ class TestHandleThreadReplyInjectsAttachments:
         assert captured["prompt"] == (
             "and this one\n\n[User attached: "
             "/tmp/slack-bridge/in/T-9/spec.pdf (application/pdf)]"
-        )
+        ) + ALLOWED
 
     def test_scrape_fallback_path_appends_note(self):
         # When the session is lost, the note must still be appended onto the
@@ -100,7 +102,7 @@ class TestHandleThreadReplyInjectsAttachments:
         assert captured["prompt"] == (
             "scraped history prompt\n\n[User attached: "
             "/tmp/slack-bridge/in/T-10/img.png (image/png)]"
-        )
+        ) + ALLOWED
 
 
 class TestSystemPromptDocumentsMarker:

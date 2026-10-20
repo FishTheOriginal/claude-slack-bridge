@@ -8,12 +8,15 @@ import pytest
 import claude_handler
 import session_store
 from claude_handler import (
-    ClaudeHandler, _BUILTIN_MODEL_EFFORT, _EFFORT_NAME_RE, _ProgressTracker, _effort_display,
-    _model_effort_default, _parse_leading_tags,
+    ClaudeHandler, _BUILTIN_MODEL_EFFORT, _EFFORT_NAME_RE, _PICKS_ALLOWED_NOTE, _ProgressTracker,
+    _effort_display, _model_effort_default, _parse_leading_tags,
 )
 from test_model_switch import (  # noqa: F401  (env is a fixture)
     FakeSlack, SpyHandler, env, make, model_flag, system_prompt, with_thread,
 )
+
+
+ALLOWED = "\n\n" + _PICKS_ALLOWED_NOTE
 
 
 def effort_flag(cmd):
@@ -331,7 +334,7 @@ class TestOneOffTag:
         h = make(tmp_path, env, replies=["ok", "ok2"])
         asyncio.run(h.handle_message("C1", "T1", "[max] think hard"))
         assert effort_flag(h.runs[0]["cmd"]) == "max"
-        assert h.runs[0]["prompt"] == "think hard"
+        assert h.runs[0]["prompt"] == "think hard" + ALLOWED
         assert "T1" not in h._thread_effort
         with_thread(h, tmp_path)
         asyncio.run(h.handle_thread_reply("C1", "T1", "and now?"))
@@ -347,7 +350,7 @@ class TestOneOffTag:
         asyncio.run(h.handle_message("C1", "T2", "[xhigh] [hotfix] fix it"))
         for ts, run in (("T1", h.runs[0]), ("T2", h.runs[1])):
             assert h._thread_config[ts] == (str(wt), None)
-            assert effort_flag(run["cmd"]) == "xhigh" and run["prompt"] == "fix it"
+            assert effort_flag(run["cmd"]) == "xhigh" and run["prompt"] == "fix it" + ALLOWED
 
     def test_thread_reply_tag_beats_thread_pick_and_survives_the_resume_retry(self, tmp_path, env):
         # Both resumes fail: the error comes back and the session is kept (no scrape).
@@ -356,7 +359,7 @@ class TestOneOffTag:
         assert asyncio.run(h.handle_thread_reply("C1", "T1", "<@UBOT> [max] go")) == FAIL
         assert len(h.runs) == 2
         assert [effort_flag(r["cmd"]) for r in h.runs] == ["max", "max"]
-        assert all("--resume" in r["cmd"] and r["prompt"] == "go" for r in h.runs)
+        assert all("--resume" in r["cmd"] and r["prompt"] == "go" + ALLOWED for r in h.runs)
         assert h._sessions["T1"] == "sid-1"
         assert h._thread_effort["T1"] == "low"
 

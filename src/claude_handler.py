@@ -270,6 +270,14 @@ _PROJECTS_UNWRITABLE = (
 _SWITCH_FAILED = "Couldn't run on {new}, so the switch was undone; this thread stays on {old}."
 _RERUN_FAILED = "The pick is saved, but the run after it failed; please send the message again."
 _SWITCH_NOTE = "\n\n[Bridge: the pick is saved; this session runs on {runs_on}. Now answer the message above.]"
+# Appended (last) to a message's prompt only when that message @-mentions the
+# bot: the system prompt says picks are honoured only in a message carrying it.
+# Never in the system prompt — a per-message change there would invalidate the
+# thread's prompt cache.
+_PICKS_ALLOWED_NOTE = "[Bridge: model/effort picks allowed in this message.]"
+# Appended once when a mention-less message's reply carried pick markers (they
+# are removed from the reply and not applied).
+_MENTION_TO_PICK = "To change the model or effort, @-mention me in the message."
 
 # Prepended to a reply produced by the scrape fallback, so the user knows the
 # thread's session was replaced and only the Slack messages carried over.
@@ -1476,7 +1484,7 @@ class ClaudeHandler:
     async def handle_message(
         self, channel: str, message_ts: str, text: str,
         files: list[tuple[str, str]] | None = None,
-        progress_cb: ProgressCb | None = None,
+        progress_cb: ProgressCb | None = None, *, mentioned: bool = True,
     ) -> str:
         """Handle a new top-level Slack message (start a new Claude session)."""
         label, once, text = _parse_leading_tags(text)
@@ -1496,13 +1504,13 @@ class ClaudeHandler:
         return await self._run_session(
             prompt, session_id=session_id, resume=False, plugin_dir=plugin_dir,
             cwd=project_dir, thread_ts=message_ts, channel=channel, progress_cb=progress_cb,
-            effort_once=once,
+            effort_once=once, mentioned=mentioned,
         )
 
     async def handle_thread_reply(
         self, channel: str, thread_ts: str, text: str,
         files: list[tuple[str, str]] | None = None,
-        progress_cb: ProgressCb | None = None,
+        progress_cb: ProgressCb | None = None, *, mentioned: bool = True,
     ) -> str:
         """Handle a threaded reply: resume the real session, else scrape once.
 
@@ -1543,7 +1551,7 @@ class ClaudeHandler:
             reply = await self._run_session(
                 prompt, session_id=session_id, resume=True, plugin_dir=plugin_dir,
                 cwd=project_dir, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
-                effort_once=once,
+                effort_once=once, mentioned=mentioned,
             )
             if not _is_run_failure(reply):
                 return reply
@@ -1551,7 +1559,7 @@ class ClaudeHandler:
             reply = await self._run_session(
                 prompt, session_id=session_id, resume=True, plugin_dir=plugin_dir,
                 cwd=project_dir, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
-                effort_once=once,
+                effort_once=once, mentioned=mentioned,
             )
             if _is_run_failure(reply):
                 logger.warning("Resume of %s failed twice; keeping the session.", session_id)
@@ -1564,7 +1572,7 @@ class ClaudeHandler:
 
         return await self._scrape_and_run(
             channel, thread_ts, project_dir, plugin_dir, files, progress_cb=progress_cb,
-            effort_once=once,
+            effort_once=once, mentioned=mentioned,
         )
 
     async def _scrape_and_run(
@@ -1572,6 +1580,7 @@ class ClaudeHandler:
         files: list[tuple[str, str]] | None = None,
         progress_cb: ProgressCb | None = None,
         effort_once: str | None = None,
+        mentioned: bool = True,
     ) -> str:
         """Last-resort fallback: replay scraped thread history under a NEW session.
 
@@ -1584,7 +1593,7 @@ class ClaudeHandler:
         reply = await self._run_session(
             prompt, session_id=new_id, resume=False, plugin_dir=plugin_dir,
             cwd=project_dir, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
-            effort_once=effort_once,
+            effort_once=effort_once, mentioned=mentioned,
         )
         if _is_run_failure(reply):
             return reply  # the new session never ran; don't swap it in
@@ -1661,7 +1670,7 @@ class ClaudeHandler:
     async def _run_session(
         self, prompt: str, *, session_id: str, resume: bool, plugin_dir: str | None,
         cwd: str | None, thread_ts: str, channel: str, progress_cb: ProgressCb | None,
-        effort_once: str | None = None,
+        effort_once: str | None = None, mentioned: bool = True,
     ) -> str:
         """Run *prompt* on the thread's model and effort, applying ``@@model`` / ``@@effort`` picks.
 
@@ -1672,7 +1681,13 @@ class ClaudeHandler:
         Notes on refused picks are kept either way. A re-run that fails twice
         undoes a pick that changed the model or effort, so a model the CLI can't
         run (e.g. a made-up ``claude-…`` id) can't lock the thread.
+
+        Picks are applied only when the message @-mentioned the bot (*mentioned*):
+        only then does each prompt — the first run's and the re-run's — end with
+        ``_PICKS_ALLOWED_NOTE``; otherwise markers are dropped (see
+        ``_apply_pick_markers``).
         """
+        allowed = ("\n\n" + _PICKS_ALLOWED_NOTE) if mentioned else ""
         model = self._effective_model(thread_ts, channel)
         effort, source = self._effective_effort(thread_ts, channel, model, effort_once)
         if resume:
@@ -1685,12 +1700,15 @@ class ClaudeHandler:
         )
         self._effort_label[thread_ts] = _effort_display(effort, source)
         reply = await self._run_claude(
-            cmd, prompt, cwd=cwd, thread_ts=thread_ts, channel=channel, progress_cb=progress_cb,
+            cmd, prompt + allowed, cwd=cwd, thread_ts=thread_ts, channel=channel,
+            progress_cb=progress_cb,
         )
         prev_thread, prev_channel = self._thread_model.get(thread_ts), self._channel_model(channel)
         prev_thread_effort = self._thread_effort.get(thread_ts)
         prev_channel_effort = self._channel_effort(channel)
-        text, notes, picked = await self._apply_pick_markers(reply, thread_ts, channel)
+        text, notes, picked = await self._apply_pick_markers(
+            reply, thread_ts, channel, mentioned=mentioned,
+        )
         if not picked:
             return _join_notes(text, notes)
         # The old run only acknowledged the pick; answer the same message after it.
@@ -1698,7 +1716,7 @@ class ClaudeHandler:
         new_effort, new_source = self._effective_effort(thread_ts, channel, new_model, effort_once)
         logger.info("Thread %s recorded a pick; re-running.", thread_ts)
         cmd = self._build_cmd(resume=session_id, plugin_dir=plugin_dir, model=new_model, effort=new_effort)
-        prompt += _SWITCH_NOTE.format(runs_on=_runs_on(new_model, new_effort))
+        prompt += _SWITCH_NOTE.format(runs_on=_runs_on(new_model, new_effort)) + allowed
         for _ in range(2):  # retry once: a transient failure shouldn't undo a good pick
             logger.info(
                 "Thread %s: model=%s effort=%s (%s)",
@@ -1710,7 +1728,9 @@ class ClaudeHandler:
                 progress_cb=progress_cb,
             )
             if not _is_run_failure(reply):
-                text, more, _ = await self._apply_pick_markers(reply, thread_ts, channel)
+                text, more, _ = await self._apply_pick_markers(
+                    reply, thread_ts, channel, mentioned=mentioned,
+                )
                 return _join_notes(text, notes + more)
         # The bridge note goes first, so the resume policy doesn't retry this reply.
         if (new_model, new_effort) == (model, effort):
@@ -1730,7 +1750,7 @@ class ClaudeHandler:
         return _join_notes(failed + "\n" + reply, notes)
 
     async def _apply_pick_markers(
-        self, reply: str, thread_ts: str, channel: str,
+        self, reply: str, thread_ts: str, channel: str, *, mentioned: bool = True,
     ) -> tuple[str, list[str], bool]:
         """Strip ``@@model`` / ``@@effort`` lines from *reply* and record each pick.
 
@@ -1741,10 +1761,20 @@ class ClaudeHandler:
         anything), and whether any pick was recorded. A channel model pick too
         small for this thread's context is still recorded for the channel, with
         a note that this thread stays put.
+
+        In a message that didn't @-mention the bot (*mentioned* false) no pick is
+        applied: the markers are only stripped, and the single note is
+        ``_MENTION_TO_PICK``.
         """
         text, picks = _parse_pick_markers(reply)
         if not picks:
             return reply, [], False
+        if not mentioned:
+            logger.info(
+                "Thread %s: %d pick marker(s) dropped — the message didn't @-mention the bot.",
+                thread_ts, len(picks),
+            )
+            return text, [_MENTION_TO_PICK], False
         notes: list[str] = []
         picked = False
         for kind, scope, name in picks:
