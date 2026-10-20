@@ -83,7 +83,8 @@ class TestSettingsModel:
 class TestEffortPicks:
     def test_thread_pick_is_recorded_persisted_and_reruns(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@effort thread xhigh\nOK.", "did X"]), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "use xhigh for this thread, then do X")) == "did X"
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "use xhigh for this thread, then do X"))
+        assert reply.splitlines()[0] == "did X"
         assert len(h.runs) == 2
         assert h._thread_effort["T1"] == "xhigh"
         assert session_store.load(tmp_path / "sessions.json")["T1"]["effort"] == "xhigh"
@@ -91,7 +92,7 @@ class TestEffortPicks:
     def test_thread_default_clears_pick(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@effort thread default", "back"]), tmp_path)
         h._thread_effort["T1"] = "max"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to the default effort")) == "back"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to the default effort")).splitlines()[0] == "back"
         assert "T1" not in h._thread_effort
         assert session_store.load(tmp_path / "sessions.json")["T1"]["effort"] is None
 
@@ -103,7 +104,8 @@ class TestEffortPicks:
     def test_channel_pick_writes_projects_json_and_reloads(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@effort channel high", "ok"],
                              mapping={"C1": str(tmp_path)}), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make high this channel's default effort")) == "ok"
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make high this channel's default effort"))
+        assert reply.splitlines()[0] == "ok"
         assert json.loads(env.read_text()) == {"C1": {"path": str(tmp_path), "effort": "high"}}
         assert h._channel_id_to_project["C1"]["effort"] == "high"
         assert h._channel_effort("C1") == "high"
@@ -242,7 +244,8 @@ class TestChildEnv:
 class TestPickReruns:
     def test_model_and_effort_in_one_message_rerun_once_with_both_flags(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model thread fable\n@@effort thread xhigh\nOn it.", "did X"]), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "use fable at xhigh for this thread, then do X")) == "did X"
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "use fable at xhigh for this thread, then do X"))
+        assert reply.splitlines()[0] == "did X"
         assert len(h.runs) == 2
         assert (model_flag(h.runs[1]["cmd"]), effort_flag(h.runs[1]["cmd"])) == ("fable", "xhigh")
         assert "[Bridge: the pick is saved; this session runs on fable at xhigh effort." in h.runs[1]["prompt"]
@@ -264,14 +267,17 @@ class TestPickReruns:
         h = with_thread(make(tmp_path, env, replies=["@@effort channel low\nDone.", "did X"],
                              mapping={"C1": str(tmp_path)}), tmp_path)
         h._thread_effort["T1"] = "xhigh"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make low the channel default, then do X")) == "did X"
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make low the channel default, then do X"))
+        assert reply.splitlines()[0] == "did X"
         assert [effort_flag(r["cmd"]) for r in h.runs] == ["xhigh", "xhigh"]
         assert h._channel_effort("C1") == "low"
 
     def test_refused_effort_with_accepted_model_still_reruns_once(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model thread fable\n@@effort thread ultra", "ok"]), tmp_path)
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
-        assert reply == "ok\n`ultra` isn't an effort level. Use low, medium, high, xhigh or max."
+        assert reply == "ok\n🧠 Model for this thread: fable (was the default model) — " \
+                        "say \"back to the default model\" to undo.\n" \
+                        "`ultra` isn't an effort level. Use low, medium, high, xhigh or max."
         assert len(h.runs) == 2 and h._thread_model["T1"] == "fable" and "T1" not in h._thread_effort
 
 

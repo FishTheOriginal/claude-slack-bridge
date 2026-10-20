@@ -278,6 +278,44 @@ _PICKS_ALLOWED_NOTE = "[Bridge: model/effort picks allowed in this message.]"
 # Appended once when a mention-less message's reply carried pick markers (they
 # are removed from the reply and not applied).
 _MENTION_TO_PICK = "To change the model or effort, @-mention me in the message."
+# One line per recorded pick, appended once the re-run after it succeeded
+# (see _run_session): scope, new value, previous effective value, how to undo.
+_CONFIRM_SCOPE = {
+    ("model", "thread"): "🧠 Model for this thread",
+    ("model", "channel"): "🧠 Default model for this channel",
+    ("effort", "thread"): "🎚️ Effort for this thread",
+    ("effort", "channel"): "🎚️ Default effort for this channel",
+}
+_CONFIRM_UNDO = {
+    ("model", "thread"): "back to the default model",
+    ("model", "channel"): "back to the default model for this channel",
+    ("effort", "thread"): "back to the default effort",
+    ("effort", "channel"): "back to the default effort for this channel",
+}
+_CONFIRM_RESTORE = {  # {was} = the value the clear removed
+    ("model", "thread"): "use {was} for this thread",
+    ("model", "channel"): "make {was} this channel's default model",
+    ("effort", "thread"): "use {was} for this thread",
+    ("effort", "channel"): "make {was} this channel's default effort",
+}
+_NO_VALUE = {"model": "the default model", "effort": "the default effort"}
+
+
+def _pick_confirmation(kind: str, scope: str, value: str | None, was: str | None, after: str | None) -> str:
+    """The confirmation line for one recorded pick.
+
+    *value* None is a clear; *was* is the effective value before the pick and
+    *after* the one once applied (what a clear falls back to). None reads as
+    ``the default model`` / ``the default effort``.
+    """
+    label = _CONFIRM_SCOPE[(kind, scope)]
+    was_s = was or _NO_VALUE[kind]
+    if value:
+        return f'{label}: {value} (was {was_s}) — say "{_CONFIRM_UNDO[(kind, scope)]}" to undo.'
+    line = f"{label}: cleared, now {after or _NO_VALUE[kind]} (was {was_s})"
+    if was is not None:
+        line += f' — say "{_CONFIRM_RESTORE[(kind, scope)].format(was=was)}" to restore it'
+    return line + "."
 
 # Prepended to a reply produced by the scrape fallback, so the user knows the
 # thread's session was replaced and only the Slack messages carried over.
@@ -1642,6 +1680,21 @@ class ClaudeHandler:
                 return level, source
         return None, ""
 
+    def _pick_state(self, thread_ts: str, channel: str) -> dict[tuple[str, str], str | None]:
+        """Effective value per (kind, scope), for confirmation lines.
+
+        Thread scope: what this thread runs on (no one-off tag). Channel scope:
+        the channel's pick, else what a pick-less thread on this model gets
+        (CLAUDE_MODEL / the model family's effort default). None = nothing set.
+        """
+        model = self._effective_model(thread_ts, channel)
+        return {
+            ("model", "thread"): model,
+            ("model", "channel"): self._channel_model(channel) or os.environ.get("CLAUDE_MODEL") or None,
+            ("effort", "thread"): self._effective_effort(thread_ts, channel, model)[0],
+            ("effort", "channel"): self._channel_effort(channel) or _model_effort_default(model or _SETTINGS_MODEL),
+        }
+
     def _channel_model(self, channel: str) -> str | None:
         return (self._channel_id_to_project.get(channel) or {}).get("model")
 
@@ -1678,7 +1731,9 @@ class ClaudeHandler:
         so), so it is dropped and the same message is re-run once on the same
         session with the — possibly unchanged — effective ``--model`` and
         ``--effort``; markers on the re-run are applied but never re-run again.
-        Notes on refused picks are kept either way. A re-run that fails twice
+        Notes on refused picks are kept either way. Once the re-run succeeds,
+        every pick recorded on either reply gets a confirmation line
+        (``_pick_confirmation``) ahead of those notes. A re-run that fails twice
         undoes a pick that changed the model or effort, so a model the CLI can't
         run (e.g. a made-up ``claude-…`` id) can't lock the thread.
 
@@ -1706,10 +1761,11 @@ class ClaudeHandler:
         prev_thread, prev_channel = self._thread_model.get(thread_ts), self._channel_model(channel)
         prev_thread_effort = self._thread_effort.get(thread_ts)
         prev_channel_effort = self._channel_effort(channel)
-        text, notes, picked = await self._apply_pick_markers(
+        before = self._pick_state(thread_ts, channel)
+        text, notes, recorded = await self._apply_pick_markers(
             reply, thread_ts, channel, mentioned=mentioned,
         )
-        if not picked:
+        if not recorded:
             return _join_notes(text, notes)
         # The old run only acknowledged the pick; answer the same message after it.
         new_model = self._effective_model(thread_ts, channel)
@@ -1728,10 +1784,17 @@ class ClaudeHandler:
                 progress_cb=progress_cb,
             )
             if not _is_run_failure(reply):
-                text, more, _ = await self._apply_pick_markers(
+                mid = self._pick_state(thread_ts, channel)
+                text, more, later = await self._apply_pick_markers(
                     reply, thread_ts, channel, mentioned=mentioned,
                 )
-                return _join_notes(text, notes + more)
+                after = self._pick_state(thread_ts, channel)
+                confirmed = [
+                    _pick_confirmation(k, s, v, before[(k, s)], mid[(k, s)]) for k, s, v in recorded
+                ] + [
+                    _pick_confirmation(k, s, v, mid[(k, s)], after[(k, s)]) for k, s, v in later
+                ]
+                return _join_notes(text, confirmed + notes + more)
         # The bridge note goes first, so the resume policy doesn't retry this reply.
         if (new_model, new_effort) == (model, effort):
             return _join_notes(_RERUN_FAILED + "\n" + reply, notes)
@@ -1751,16 +1814,17 @@ class ClaudeHandler:
 
     async def _apply_pick_markers(
         self, reply: str, thread_ts: str, channel: str, *, mentioned: bool = True,
-    ) -> tuple[str, list[str], bool]:
+    ) -> tuple[str, list[str], list[tuple[str, str, str | None]]]:
         """Strip ``@@model`` / ``@@effort`` lines from *reply* and record each pick.
 
-        Returns ``(text, notes, picked)``: the reply without marker lines, one
+        Returns ``(text, notes, recorded)``: the reply without marker lines, one
         plain sentence per refused pick (unknown model or effort level, thread
         context bigger than the target model's window, ``max`` as a channel
         effort, a channel pick that can't be stored — none of which changes
-        anything), and whether any pick was recorded. A channel model pick too
-        small for this thread's context is still recorded for the channel, with
-        a note that this thread stays put.
+        anything), and the recorded picks as ``(kind, scope, value)`` in marker
+        order (``value`` None for a clear). A channel model pick too small for
+        this thread's context is still recorded for the channel, with a note
+        that this thread stays put.
 
         In a message that didn't @-mention the bot (*mentioned* false) no pick is
         applied: the markers are only stripped, and the single note is
@@ -1768,15 +1832,15 @@ class ClaudeHandler:
         """
         text, picks = _parse_pick_markers(reply)
         if not picks:
-            return reply, [], False
+            return reply, [], []
         if not mentioned:
             logger.info(
                 "Thread %s: %d pick marker(s) dropped — the message didn't @-mention the bot.",
                 thread_ts, len(picks),
             )
-            return text, [_MENTION_TO_PICK], False
+            return text, [_MENTION_TO_PICK], []
         notes: list[str] = []
-        picked = False
+        recorded: list[tuple[str, str, str | None]] = []
         for kind, scope, name in picks:
             if kind == "effort":
                 level = None if name == "default" else name
@@ -1793,7 +1857,7 @@ class ClaudeHandler:
                     if refused:
                         notes.append(refused)
                         continue
-                picked = True
+                recorded.append((kind, scope, level))
                 continue
             model = None if name == "default" else name
             if model and not _MODEL_NAME_RE.match(model):
@@ -1816,8 +1880,8 @@ class ClaudeHandler:
                     continue
                 if not fits and thread_ts not in self._thread_model:
                     notes.append(_CTX_TOO_BIG_HERE.format(**sizes))
-            picked = True
-        return text, notes, picked
+            recorded.append((kind, scope, model))
+        return text, notes, recorded
 
     async def _set_channel_field(self, channel: str, key: str, value: str | None) -> str | None:
         """Write (or, for None, remove) *key* on the channel's projects.json entry.

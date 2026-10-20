@@ -221,7 +221,7 @@ class TestThreadSwitch:
     def test_marker_switches_and_reruns_once_on_resume(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=[MARK, "answer from fable"]), tmp_path)
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "use fable: do X"))
-        assert reply == "answer from fable"                       # first reply suppressed
+        assert reply.splitlines()[0] == "answer from fable"       # first reply suppressed
         assert len(h.runs) == 2
         assert model_flag(h.runs[0]["cmd"]) is None
         assert model_flag(h.runs[1]["cmd"]) == "fable"
@@ -232,7 +232,7 @@ class TestThreadSwitch:
 
     def test_new_message_reruns_with_resume_of_minted_session(self, tmp_path, env):
         h = make(tmp_path, env, replies=[MARK, "fable here"])
-        assert asyncio.run(h.handle_message("C1", "T1", "use fable: do X")) == "fable here"
+        assert asyncio.run(h.handle_message("C1", "T1", "use fable: do X")).splitlines()[0] == "fable here"
         sid = h._sessions["T1"]
         assert "--session-id" in h.runs[0]["cmd"] and "--resume" not in h.runs[0]["cmd"]
         assert h.runs[1]["cmd"][h.runs[1]["cmd"].index("--resume") + 1] == sid
@@ -243,7 +243,7 @@ class TestThreadSwitch:
         # the task in the same message is answered by the re-run, even with no change.
         h = with_thread(make(tmp_path, env, replies=["@@model thread fable\nAlready on it.", "did X"]), tmp_path)
         h._thread_model["T1"] = "fable"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "use fable: do X")) == "did X"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "use fable: do X")).splitlines()[0] == "did X"
         assert [model_flag(r["cmd"]) for r in h.runs] == ["fable", "fable"]
 
     def test_markerless_reply_is_never_rerun_even_if_ctx_outgrew_channel_pick(self, tmp_path, env):
@@ -263,14 +263,14 @@ class TestThreadSwitch:
         h = with_thread(make(tmp_path, env, replies=["@@model thread default", "did X"],
                              mapping={"C1": {"path": str(tmp_path), "model": "fable"}}), tmp_path)
         h._thread_model["T1"] = "fable"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to default, then do X")) == "did X"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to default, then do X")).splitlines()[0] == "did X"
         assert [model_flag(r["cmd"]) for r in h.runs] == ["fable", "fable"]
         assert "T1" not in h._thread_model
 
     def test_default_clears_pick_and_reruns_without_flag(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model thread default", "back"]), tmp_path)
         h._thread_model["T1"] = "fable"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to default")) == "back"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "back to default")).splitlines()[0] == "back"
         assert "T1" not in h._thread_model
         assert session_store.load(tmp_path / "sessions.json")["T1"]["model"] is None
         assert model_flag(h.runs[1]["cmd"]) is None
@@ -278,14 +278,14 @@ class TestThreadSwitch:
 
     def test_marker_on_rerun_is_applied_but_not_rerun_again(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=[MARK, "@@model thread haiku\nok"]), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")) == "ok"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")).splitlines()[0] == "ok"
         assert len(h.runs) == 2
         assert h._thread_model["T1"] == "haiku"
 
     def test_retry_after_switch_uses_new_model(self, tmp_path, env):
         fail = "Sorry, I encountered an error processing your request."
         h = with_thread(make(tmp_path, env, replies=[MARK, fail, "ok"]), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")) == "ok"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")).splitlines()[0] == "ok"
         assert len(h.runs) == 3
         assert model_flag(h.runs[2]["cmd"]) == "fable" and "--resume" in h.runs[2]["cmd"]
 
@@ -307,8 +307,8 @@ class TestRefusals:
     def test_context_guard_allows_big_window_and_unknown_family(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model thread opus", "o", "@@model thread best", "b"]), tmp_path)
         h._thread_ctx["T1"] = 450_000
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")) == "o"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")) == "b"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")).splitlines()[0] == "o"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "hi")).splitlines()[0] == "b"
         assert len(h.runs) == 4 and h._thread_model["T1"] == "best"
 
     def test_channel_pick_without_projects_entry_notes_user(self, tmp_path, env):
@@ -322,7 +322,7 @@ class TestChannelPick:
     def test_sets_model_on_string_entry_reloads_and_reruns(self, tmp_path, env):
         h = with_thread(make(tmp_path, env, replies=["@@model channel fable", "ok"],
                              mapping={"C1": str(tmp_path)}), tmp_path)
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make fable the default")) == "ok"
+        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make fable the default")).splitlines()[0] == "ok"
         assert json.loads(env.read_text()) == {"C1": {"path": str(tmp_path), "model": "fable"}}
         assert h._channel_id_to_project["C1"]["model"] == "fable"
         assert model_flag(h.runs[1]["cmd"]) == "fable"
@@ -344,7 +344,8 @@ class TestChannelPick:
         h = with_thread(make(tmp_path, env, replies=["@@model channel haiku\nDone.", "did X"],
                              mapping={"C1": str(tmp_path)}), tmp_path)
         h._thread_model["T1"] = "opus"
-        assert asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X")) == "did X"
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X"))
+        assert reply.splitlines()[0] == "did X"
         assert [model_flag(r["cmd"]) for r in h.runs] == ["opus", "opus"]  # this thread keeps its pick
         assert "the pick is saved; this session runs on opus at xhigh effort." in h.runs[1]["prompt"]
         assert h._channel_id_to_project["C1"]["model"] == "haiku"  # still recorded for other threads
@@ -439,7 +440,9 @@ class TestChannelPickVsBigThread:
                              mapping={"C1": str(tmp_path)}), tmp_path)
         h._thread_ctx["T1"] = 450_000
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X"))
-        assert reply == "did X\nhaiku is now this channel's default, but this thread stays put: " \
+        assert reply == "did X\n🧠 Default model for this channel: haiku (was the default model) — say " \
+                        "\"back to the default model for this channel\" to undo.\n" \
+                        "haiku is now this channel's default, but this thread stays put: " \
                         "its context is ~450k tokens, more than haiku's 200k window."
         assert json.loads(env.read_text()) == {"C1": {"path": str(tmp_path), "model": "haiku"}}
         assert [model_flag(r["cmd"]) for r in h.runs] == [None, None]  # re-run answers the task
