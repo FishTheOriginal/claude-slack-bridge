@@ -10,6 +10,7 @@
 
   "C012AB3CD45": {
     "path": "/path/to/project",
-    "model": "fable"
+    "model": "fable",
+    "effort": "high"
   }
 }

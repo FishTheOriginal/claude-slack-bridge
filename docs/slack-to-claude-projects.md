@@ -94,6 +94,14 @@ Just add a line to `projects.json` and restart the daemon. No changes to `docker
 }
 ```
 
+**Optional `effort`** — the channel's default reasoning effort: `low`, `medium`, `high` or `xhigh` (`max` is refused here — it is for a thread or a single message). Set it by hand and `./reload-mapping.sh`, or tell the bot "make high this channel's default effort". A thread's own pick wins over it.
+
+```json
+{
+  "#my-project": { "path": "/path/to/project", "model": "fable", "effort": "high" }
+}
+```
+
 Both formats can coexist in the same file. See `projects.json.example` for a full template.
 
 ### `plugin_dir` — loading Claude Code skills
@@ -124,6 +132,67 @@ from the workspace directory, so the skill's commands and `CLAUDE.md` are active
   }
 }
 ```
+
+---
+
+## Reasoning effort
+
+Every run has a reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Higher levels think more and cost more.
+
+### Sticky picks, in plain words
+
+Ask the bot, in a new message or a thread reply:
+
+```
+@claude-bot use xhigh for this thread
+@claude-bot make high this channel's default effort
+@claude-bot back to the default effort
+```
+
+Claude answers with a marker line (`@@effort thread <level>` or `@@effort channel <level>`, with `default` in place of the level to clear a pick). The bridge records the pick, removes the line from the reply and re-runs your message with the pick in place. A thread pick is stored with the thread and survives a restart. A channel pick is written to the channel's `projects.json` entry as `"effort"` (see above) and applies to every thread without its own pick.
+
+Each run takes the first of these that is set:
+
+one-off tag → thread pick → channel `effort` → per-model default in `model_context.json` (`fable: high`, `opus: xhigh`, `sonnet: high`, `haiku: medium`, `default: high`; edit the file and restart to change it)
+
+The table keys match parts of the model id. When the bridge passes no `--model` (no pick and no `CLAUDE_MODEL`), it looks up the `model` from `~/.claude/settings.json`.
+
+### One message only: `[level]`
+
+Start a message with `[low]`, `[medium]`, `[high]`, `[xhigh]` or `[max]` to use that level for this one run. No pick changes.
+
+```
+@claude-bot [max] find the race in session_store.py
+@claude-bot [hotfix] [max] why is /healthz returning 500?
+@claude-bot [max] [hotfix] why is /healthz returning 500?
+```
+
+In a thread, reply with e.g. `[xhigh] now try the other approach`.
+
+The tag goes at the start of a top-level message or a thread reply, after any `@mentions`. Next to a worktree label (see [Worktrees](#worktrees)) it can go first or second. A thread reply only takes the effort tag, because the thread keeps its worktree. A tag anywhere else in the text is plain text.
+
+Writing `ultrathink` in a message also works, as it does in the CLI. It asks for deeper reasoning on that turn and leaves the level unchanged.
+
+The live status line shows the level the bridge asked for, e.g. `… · effort high`, or `effort max (this message)` for a one-off tag.
+
+### `max`
+
+`max` is for a thread pick or a single `[max]` message, never a channel default. Asking for it as a channel default is refused with a note, and `"effort": "max"` written by hand in `projects.json` or `model_context.json` is ignored with a warning in the log. Subagents inherit the run's level, so a `[max]` message spawns max subagents. That is where max gets expensive.
+
+### Switching models
+
+A sticky effort pick survives a model switch. With no pick, the default follows the new model family: an Opus thread switched to Fable goes from `xhigh` to `high`. Models that don't support `xhigh` or `max` are clamped to `high` by the CLI, silently; the status line still shows the requested level.
+
+### Caveats
+
+- A worktree named after an effort level can't be picked with a tag: `[high]` is always an effort.
+- A `[max]` message that also asks for a sticky pick runs at max but may not record the pick. For example, in `[max] use max for this thread` Claude sees the run already at max and treats the request as done. Send the sticky request on its own.
+
+### What the bridge passes to `claude`
+
+- `--effort <level>` on every run: new thread, resume, re-run after a pick and scrape fallback. The CLI's own effort settings never decide. Keep a `default` row in `model_context.json`; without one, a model that matches no row runs with no `--effort`.
+- `CLAUDE_CODE_EFFORT_LEVEL` is removed from the child's environment. It would silently override the flag.
+- `CLAUDE_CODE_SNAPPY_PELICAN=1` is set, so Claude can pass `effort: "lower" | "higher"` (one step from the run's level) to the subagents it starts.
 
 ---
 
