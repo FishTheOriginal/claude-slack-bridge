@@ -7,6 +7,7 @@ One page for people who drive Claude Code from Slack. The bot works inside the p
 - **Start a thread:** @-mention the bot in a channel, e.g. `@claude-bot fix the login redirect`. It answers in a thread.
 - **Continue:** reply in that thread; no mention needed. The thread keeps its session, so Claude remembers the earlier messages and its work there. If it ever can't resume, the reply starts with `⚠️ New session:` and it only knows the thread's messages.
 - **New topic, new thread.** Each message is answered with the whole thread in context, so long threads cost more per message. The status line says "consider a new session" once the context is more than half full.
+- **Slash commands:** send `@claude-bot /<command> <args>` to run that Claude Code command; in a thread a space before the `/` also works (Slack won't send a message that starts with `/`).
 - **Stop a run:** react 🛑 on the live status message (the bot pre-adds it) or on the message that started the run. The run is killed, `⏹️ Stopped.` is posted and the partial reply is dropped.
 
 ## Model and effort
@@ -17,12 +18,12 @@ One page for people who drive Claude Code from Slack. The bot works inside the p
 - **@-mention the bot in the message that asks.** A thread reply without the mention never changes the thread's or channel's model or effort, so you can discuss levels freely; a new thread's first message always carries the mention.
 - **Confirmation:** after a change the reply ends with one line per change, e.g. `🎚️ Effort for this thread: xhigh (was high) — say "back to the default effort" to undo.` If a change couldn't be applied, a note says why instead.
 - **Defaults** when nothing is picked: Fable high, Opus xhigh, Sonnet high, Haiku medium.
-- **One message only:** start it with `[xhigh]` or `[max]`, e.g. `[max] find the race in session_store.py`; nothing sticks. Writing `ultrathink` anywhere in a message asks for deeper reasoning on that turn.
+- **One message only:** start it with `[xhigh]` or `[max]`, e.g. `[max] why does the signup test fail only on CI?`; nothing sticks, and in a thread reply it needs no @-mention. Writing `ultrathink` anywhere in a message asks for deeper reasoning on that turn.
 - **Ask** "what model and effort are you on?" and it tells you.
 
 ## Worktrees
 
-- Start a thread with `[<worktree>]` to work in that git worktree: `@claude-bot [hotfix] why is /healthz returning 500?`. The thread stays there; replies need no tag. An effort tag can go before or after it: `[hotfix] [max] …`.
+- Start a thread with `[<worktree>]` to work in that git worktree: `@claude-bot [hotfix] why is /healthz returning 500?`. The thread stays there; replies need no tag. An effort tag can go before or after it: `[hotfix] [max] …`. A label that matches no worktree is dropped and the thread runs in the channel's main checkout.
 
 ## Files and diffs
 

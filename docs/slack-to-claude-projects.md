@@ -88,7 +88,7 @@ Just add a line to `projects.json` and restart the daemon. No changes to `docker
 }
 ```
 
-**Optional `model`** — the channel's default Claude model (a CLI alias such as `fable`, `opus`, `haiku`, optionally `[1m]`, or a full `claude-…` id). Set it by hand and `./reload-mapping.sh`, or just tell the bot "make Fable this channel's default" — it writes this key itself.
+**Optional `model`** — the channel's default Claude model (a CLI alias such as `fable`, `opus`, `haiku`, optionally `[1m]`, or a full `claude-…` id). Set it by hand and `./reload-mapping.sh`, or just tell the bot "make Fable this channel's default" — it writes this key itself. Model picks follow the same @-mention rule as effort picks (see [Sticky picks, in plain words](#sticky-picks-in-plain-words)).
 
 ```json
 {

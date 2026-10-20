@@ -21,6 +21,7 @@ KEYWORDS = {
     "files both ways": "Attach",
     "diffs / phone PNG": "phone version",
     "pick confirmation + undo": "to undo",
+    "slash commands": "@claude-bot /<command>",
 }
 
 
