@@ -31,6 +31,7 @@ from claude_handler import (
     _RUN_FAILURE_SENTINELS,
     _TIMEOUT_REPLY,
 )
+import session_store
 from crash_recovery import recover_interrupted_runs
 from security import AccessControl, SecurityConfig
 from slack_markdown import build_markdown_payloads
@@ -485,13 +486,16 @@ class SlackDaemon:
             self._trigger_to_thread[status_ts] = thread_ts
             await self._add_stop_reaction(channel, status_ts)
             await self._remove_stop_reaction(channel, trigger_ts)
+            # Persist so boot crash-recovery can delete a status message orphaned
+            # by a daemon death mid-run (else it sits frozen at "Working…").
+            session_store.upsert(thread_ts, status_ts=status_ts)
 
         return _ProgressReporter(
             self._app.client, channel, thread_ts, on_status_posted=_on_status_posted,
         )
 
     async def _unwind_status_stop(
-        self, channel: str, reporter: "_ProgressReporter | None"
+        self, channel: str, thread_ts: str, reporter: "_ProgressReporter | None"
     ) -> None:
         """At run end, unwire status-message stopping and tidy its 🛑 reaction."""
         if reporter is None or reporter.posted_ts is None:
@@ -499,6 +503,7 @@ class SlackDaemon:
         self._trigger_to_thread.pop(reporter.posted_ts, None)
         if reporter.present:  # message survives as the summary -> remove the 🛑
             await self._remove_stop_reaction(channel, reporter.posted_ts)
+        session_store.upsert(thread_ts, status_ts=None)  # run over: nothing to orphan
 
     async def _handle_claude_new_message(
         self, channel: str, message_ts: str, text: str, trigger_ts: str,
@@ -539,7 +544,7 @@ class SlackDaemon:
             # later run on this thread_ts is not silently suppressed.
             self._claude._stopped.discard(message_ts)
             await self._remove_stop_reaction(channel, trigger_ts)
-            await self._unwind_status_stop(channel, reporter)
+            await self._unwind_status_stop(channel, message_ts, reporter)
             self._trigger_to_thread.pop(trigger_ts, None)
             self._active_threads.discard(message_ts)
 
@@ -580,7 +585,7 @@ class SlackDaemon:
             # later run on this thread_ts is not silently suppressed.
             self._claude._stopped.discard(thread_ts)
             await self._remove_stop_reaction(channel, trigger_ts)
-            await self._unwind_status_stop(channel, reporter)
+            await self._unwind_status_stop(channel, thread_ts, reporter)
             self._trigger_to_thread.pop(trigger_ts, None)
             self._active_threads.discard(thread_ts)
 

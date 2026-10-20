@@ -78,6 +78,14 @@ async def recover_interrupted_runs(
 
         channel = rec.get("channel")
         if channel:
+            # Delete the orphaned live-status message so it doesn't sit in the
+            # thread frozen at a stale "Working…" state.
+            status_ts = rec.get("status_ts")
+            if status_ts:
+                try:
+                    await slack_client.chat_delete(channel=channel, ts=status_ts)
+                except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                    logger.warning("Failed to delete orphaned status %s: %s", status_ts, exc)
             try:
                 await slack_client.chat_postMessage(
                     channel=channel, thread_ts=thread_ts, text=INTERRUPTED_NOTICE,
@@ -91,6 +99,6 @@ async def recover_interrupted_runs(
             )
 
         session_store.upsert(
-            thread_ts, in_flight=False, pid=None, path=store_path
+            thread_ts, in_flight=False, pid=None, status_ts=None, path=store_path
         )
     return recovered

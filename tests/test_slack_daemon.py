@@ -400,8 +400,10 @@ class TestLiveProgressToggle:
 
 
 class TestStatusReactionStop:
-    def test_status_post_wires_reaction_and_drops_trigger(self, monkeypatch):
+    def test_status_post_wires_reaction_and_drops_trigger(self, monkeypatch, tmp_path):
         import slack_daemon as sd
+        import session_store
+        monkeypatch.setattr(session_store, "SESSIONS_PATH", tmp_path / "sessions.json")
         d = make_daemon(monkeypatch)
         monkeypatch.setattr(sd, "LIVE_PROGRESS", True)
         reporter = d._make_reporter("C1", "thread.1", "trig.1")
@@ -411,6 +413,8 @@ class TestStatusReactionStop:
 
         # Reacting 🛑 on the status message now resolves to the run...
         assert d._trigger_to_thread["status.9"] == "thread.1"
+        # ...the status ts is persisted so boot crash-recovery can delete an orphan...
+        assert session_store.load()["thread.1"]["status_ts"] == "status.9"
         # ...the bot put 🛑 on the status message...
         assert {"channel": "C1", "name": "octagonal_sign", "timestamp": "status.9"} \
             in d._app.client.added
@@ -439,16 +443,20 @@ class TestStatusReactionStop:
             {"channel": "C1", "thread_ts": "thread.1", "text": "⏹️ Stopped."}
         ]
 
-    def test_unwind_clears_mapping_and_reaction_when_message_present(self, monkeypatch):
+    def test_unwind_clears_mapping_and_reaction_when_message_present(self, monkeypatch, tmp_path):
         import slack_daemon as sd
+        import session_store
+        monkeypatch.setattr(session_store, "SESSIONS_PATH", tmp_path / "sessions.json")
+        session_store.upsert("thread.1", status_ts="status.9")  # as persisted on post
         d = make_daemon(monkeypatch)
         reporter = sd._ProgressReporter(d._app.client, "C1", "thread.1")
         reporter.posted_ts = "status.9"
         reporter._status_ts = "status.9"  # still present (finished as summary)
         d._trigger_to_thread["status.9"] = "thread.1"
 
-        asyncio.run(d._unwind_status_stop("C1", reporter))
+        asyncio.run(d._unwind_status_stop("C1", "thread.1", reporter))
 
         assert "status.9" not in d._trigger_to_thread
         assert {"channel": "C1", "name": "octagonal_sign", "timestamp": "status.9"} \
             in d._app.client.removed
+        assert session_store.load()["thread.1"]["status_ts"] is None  # nothing to orphan
