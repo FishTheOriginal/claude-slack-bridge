@@ -19,6 +19,7 @@ KEYWORDS = {
     "stop reaction": "🛑",
     "status line": "live status",
     "files both ways": "Attach",
+    "files with the reply text": "same message as the reply",
     "diffs / phone PNG": "phone version",
     "pick confirmation + undo": "to undo",
     "slash commands": "@claude-bot /<command>",

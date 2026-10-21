@@ -1,111 +1,122 @@
-"""Outbound attachment delivery: @@attach upload + marker stripping in the daemon."""
+"""Outbound attachment delivery: the reply text and its @@attach files as one message."""
 
 import asyncio
 import types
 from unittest.mock import AsyncMock, patch
 
 from slack_daemon import SlackDaemon, _meta_context_block, _reply_footer_blocks
+from slack_markdown import build_markdown_payloads
 
 
-def _run_deliver(channel, thread_ts, response, *, fake_post, upload_return):
-    """Build a SlackDaemon INSIDE the loop, stub its post + upload_files, and
-    run _deliver_response. Returns the patched upload_files mock for assertions.
+def _run_deliver(response, *, upload_return=([], False), footer_blocks=None):
+    """Run the REAL _deliver_response with a capturing client and a stubbed
+    upload_files. Returns (upload_files mock, chat_postMessage kwargs list).
 
     SlackDaemon.__init__ builds an AsyncSocketModeHandler that creates an
     aiohttp.ClientSession, which requires a running event loop — so the daemon
     MUST be constructed inside asyncio.run, not at module/helper top level.
-    self._app.client is a read-only property, so outbound uploads are exercised
-    by patching slack_daemon.attachments.upload_files rather than the client.
     """
     async def _main():
+        posts: list[dict] = []
+
+        class _C:
+            async def chat_postMessage(self, **kw):
+                posts.append(kw)
+                return {"ts": "1"}
+
         with patch(
             "slack_daemon.attachments.upload_files",
             new=AsyncMock(return_value=upload_return),
         ) as up:
             d = SlackDaemon(bot_token="xoxb-test", app_token="xapp-test")
-            d._post_response = fake_post  # type: ignore[assignment]
-            await d._deliver_response(channel, thread_ts, response)
-            return up
+            d._app = types.SimpleNamespace(client=_C())  # stub the bolt app's client
+            await d._deliver_response("C1", "T-1", response, footer_blocks=footer_blocks)
+            return up, posts
 
     return asyncio.run(_main())
 
 
 class TestDeliverResponse:
-    def test_uploads_existing_path_strips_marker_and_posts_remainder(self, tmp_path):
-        posted = {}
-
-        async def fake_post(channel, thread_ts, text, footer_blocks=None):
-            posted["channel"] = channel
-            posted["thread_ts"] = thread_ts
-            posted["text"] = text
-
+    def test_text_rides_on_the_file_upload(self, tmp_path):
         chart = tmp_path / "chart.png"
         chart.write_bytes(b"PNG")
         reply = f"Here is the chart.\n@@attach {chart}\nDone."
 
-        up = _run_deliver(
-            "C1", "T-1", reply, fake_post=fake_post, upload_return=[str(chart)]
-        )
+        up, posts = _run_deliver(reply, upload_return=([str(chart)], True))
 
         up.assert_awaited_once()
         kwargs = up.await_args.kwargs
-        # _deliver_response passes the client positionally and paths as a kwarg.
         assert kwargs["paths"] == [str(chart)]
         assert kwargs["channel"] == "C1"
         assert kwargs["thread_ts"] == "T-1"
-        assert posted["text"] == "Here is the chart.\nDone."
-        assert "@@attach" not in posted["text"]
+        assert kwargs["blocks"] == build_markdown_payloads("Here is the chart.\nDone.")[0]["blocks"]
+        assert posts == []  # the text went out with the file, not on its own
 
-    def test_nonexistent_path_still_attempted_but_text_stripped(self, tmp_path):
-        # _deliver_response always delegates to upload_files when markers exist;
-        # the *existence* skip lives in upload_files itself (covered in Task 3).
-        # Here we assert the marker line is stripped from the posted text even
-        # when the path is bogus, and upload_files is still called with it.
-        posted = {}
-
-        async def fake_post(channel, thread_ts, text, footer_blocks=None):
-            posted["text"] = text
-
+    def test_text_posted_on_its_own_when_upload_did_not_carry_it(self, tmp_path):
         missing = tmp_path / "nope.png"  # never created
         reply = f"text before\n@@attach {missing}\ntext after"
 
-        up = _run_deliver(
-            "C1", "T-2", reply, fake_post=fake_post, upload_return=[]
-        )
+        up, posts = _run_deliver(reply, upload_return=([], False))
 
-        up.assert_awaited_once()
         assert up.await_args.kwargs["paths"] == [str(missing)]
-        assert posted["text"] == "text before\ntext after"
+        assert len(posts) == 1
+        assert posts[0]["blocks"][0]["text"] == "text before\ntext after"
+        assert "@@attach" not in posts[0]["text"]
+
+    def test_long_reply_files_ride_on_the_last_piece(self, tmp_path):
+        chart = tmp_path / "chart.png"
+        chart.write_bytes(b"PNG")
+        text = "\n\n".join(f"paragraph {i} " + "x" * 400 for i in range(250))
+        pieces = build_markdown_payloads(text)
+        assert len(pieces) > 1
+
+        up, posts = _run_deliver(f"{text}\n@@attach {chart}", upload_return=([str(chart)], True))
+
+        assert [p["blocks"] for p in posts] == [p["blocks"] for p in pieces[:-1]]
+        assert up.await_args.kwargs["blocks"] == pieces[-1]["blocks"]
 
     def test_no_markers_posts_full_text_no_upload(self):
-        posted = {}
-
-        async def fake_post(channel, thread_ts, text, footer_blocks=None):
-            posted["text"] = text
-
-        up = _run_deliver(
-            "C1", "T-3", "just a normal reply", fake_post=fake_post, upload_return=[]
-        )
+        up, posts = _run_deliver("just a normal reply")
 
         up.assert_not_awaited()
-        assert posted["text"] == "just a normal reply"
+        assert len(posts) == 1
+        assert posts[0]["blocks"][0]["text"] == "just a normal reply"
 
-    def test_reply_only_marker_posts_nothing(self, tmp_path):
-        post_calls = []
-
-        async def fake_post(channel, thread_ts, text, footer_blocks=None):
-            post_calls.append(text)
-
+    def test_reply_only_marker_uploads_without_text(self, tmp_path):
         chart = tmp_path / "only.png"
         chart.write_bytes(b"X")
 
-        up = _run_deliver(
-            "C1", "T-4", f"@@attach {chart}", fake_post=fake_post,
-            upload_return=[str(chart)],
-        )
+        up, posts = _run_deliver(f"@@attach {chart}", upload_return=([str(chart)], False))
 
         up.assert_awaited_once()
-        assert post_calls == []  # no text remained, so no chat_postMessage
+        assert up.await_args.kwargs["blocks"] is None
+        assert posts == []  # no text remained, so no chat_postMessage
+
+    def test_footer_rides_with_the_text_and_files(self, tmp_path):
+        chart = tmp_path / "chart.png"
+        chart.write_bytes(b"PNG")
+        footer = [_meta_context_block("3 tools · 1m02s")]
+
+        up, posts = _run_deliver(
+            f"Here.\n@@attach {chart}", upload_return=([str(chart)], True), footer_blocks=footer,
+        )
+
+        blocks = up.await_args.kwargs["blocks"]
+        assert blocks[0] == {"type": "markdown", "text": "Here."}
+        assert blocks[-1] == footer[0]
+        assert posts == []
+
+    def test_files_only_reply_carries_the_footer(self, tmp_path):
+        chart = tmp_path / "only.png"
+        chart.write_bytes(b"X")
+        footer = [_meta_context_block("3 tools · 1m02s")]
+
+        up, posts = _run_deliver(
+            f"@@attach {chart}", upload_return=([str(chart)], True), footer_blocks=footer,
+        )
+
+        assert up.await_args.kwargs["blocks"] == footer
+        assert posts == []
 
 
 def _post_with_capture(footer_blocks):

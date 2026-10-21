@@ -28,7 +28,7 @@ One page for people who drive Claude Code from Slack. The bot works inside the p
 ## Files and diffs
 
 - **Attach files** to any message, new thread or reply: images are looked at, documents are read.
-- **Files back:** ask for a file, screenshot or image and it is uploaded into the thread.
+- **Files back:** ask for a file, screenshot or image and it is uploaded into the thread, in the same message as the reply text (up to 10 files per message; more follow in extra messages).
 - **Diffs** come as `diff` code blocks: colored on desktop, plain on phones. Ask for a **phone version** to get them as PNG images, one per changed file (long ones split into pages).
 
 ## The live status message

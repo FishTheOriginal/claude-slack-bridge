@@ -1,6 +1,7 @@
 """Unit tests for src/attachments.py — Slack file download/upload + marker parsing."""
 
 import asyncio
+import json
 import os
 
 import attachments
@@ -221,39 +222,173 @@ class TestParseAttachMarkers:
         assert paths == ["/tmp/x/only.png"]
 
 
-class TestUploadFiles:
-    def test_uploads_existing_path_into_thread(self, tmp_path):
-        p = tmp_path / "chart.png"
-        p.write_bytes(b"PNG")
-        client = AsyncMock()
+class _UploadResp:
+    def __init__(self, status: int) -> None:
+        self.status = status
 
-        uploaded = asyncio.run(
-            upload_files(client, channel="C1", thread_ts="T-1", paths=[str(p)])
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class FakeUploadSession:
+    """Stand-in for aiohttp.ClientSession on the upload side: records POSTs."""
+
+    def __init__(self, fail_urls: set[str] | None = None) -> None:
+        self.posts: list[tuple[str, bytes]] = []
+        self._fail = fail_urls or set()
+
+    def post(self, url: str, data: bytes):
+        self.posts.append((url, data))
+        return _UploadResp(500 if url in self._fail else 200)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _upload_client(complete_side_effect=None):
+    """AsyncMock Slack client: file N gets id ``F<N>`` and upload URL ``u<N>``."""
+    client = AsyncMock()
+    counter = iter(range(1, 1000))
+
+    async def _get_url(filename, length):
+        n = next(counter)
+        return {"upload_url": f"u{n}", "file_id": f"F{n}"}
+
+    client.files_getUploadURLExternal.side_effect = _get_url
+    client.api_call.side_effect = complete_side_effect
+    return client
+
+
+def _completes(client) -> list[dict]:
+    """The ``data`` of each files.completeUploadExternal call, in order."""
+    out = []
+    for c in client.api_call.await_args_list:
+        assert c.args == ("files.completeUploadExternal",)
+        out.append(c.kwargs["data"])
+    return out
+
+
+def _upload(client, paths, session=None, **kw):
+    session = session or FakeUploadSession()
+    return asyncio.run(upload_files(
+        client, channel="C1", thread_ts="T-1", paths=paths,
+        session_factory=_factory(session), **kw,
+    ))
+
+
+class TestUploadFiles:
+    def test_files_go_out_together_in_one_message(self, tmp_path):
+        a, b = tmp_path / "a.png", tmp_path / "b.pdf"
+        a.write_bytes(b"PNG")
+        b.write_bytes(b"PDF!")
+        client = _upload_client()
+        session = FakeUploadSession()
+
+        uploaded, blocks_posted = _upload(client, [str(a), str(b)], session)
+
+        assert uploaded == [str(a), str(b)]
+        assert blocks_posted is False
+        assert [c.kwargs for c in client.files_getUploadURLExternal.await_args_list] == [
+            {"filename": "a.png", "length": 3}, {"filename": "b.pdf", "length": 4},
+        ]
+        assert session.posts == [("u1", b"PNG"), ("u2", b"PDF!")]
+        (data,) = _completes(client)
+        assert json.loads(data["files"]) == [
+            {"id": "F1", "title": "a.png"}, {"id": "F2", "title": "b.pdf"},
+        ]
+        assert data["channel_id"] == "C1"
+        assert data["thread_ts"] == "T-1"
+        assert "blocks" not in data
+
+    def test_blocks_ride_on_the_same_message(self, tmp_path):
+        a = tmp_path / "a.png"
+        a.write_bytes(b"PNG")
+        blocks = [{"type": "markdown", "text": "Here it is."}]
+        client = _upload_client()
+
+        uploaded, blocks_posted = _upload(client, [str(a)], blocks=blocks)
+
+        assert uploaded == [str(a)]
+        assert blocks_posted is True
+        (data,) = _completes(client)
+        # Sent in the POST body: Slack refuses a long reply in the query string.
+        assert json.loads(data["blocks"]) == blocks
+
+    def test_rejected_blocks_retry_without_them(self, tmp_path):
+        a = tmp_path / "a.png"
+        a.write_bytes(b"PNG")
+        client = _upload_client(complete_side_effect=[RuntimeError("invalid_blocks"), {"ok": True}])
+
+        uploaded, blocks_posted = _upload(
+            client, [str(a)], blocks=[{"type": "markdown", "text": "x"}]
         )
 
-        assert uploaded == [str(p)]
-        client.files_upload_v2.assert_awaited_once()
-        kwargs = client.files_upload_v2.await_args.kwargs
-        assert kwargs["channel"] == "C1"
-        assert kwargs["thread_ts"] == "T-1"
-        assert kwargs["file"] == str(p)
-        assert kwargs["filename"] == "chart.png"
+        assert uploaded == [str(a)]
+        assert blocks_posted is False
+        first, second = _completes(client)
+        assert "blocks" in first and "blocks" not in second
 
     def test_skips_nonexistent_path(self, tmp_path):
         good = tmp_path / "good.png"
         good.write_bytes(b"X")
         missing = str(tmp_path / "nope.png")
-        client = AsyncMock()
+        client = _upload_client()
 
-        uploaded = asyncio.run(
-            upload_files(client, channel="C1", thread_ts="T", paths=[missing, str(good)])
-        )
+        uploaded, _ = _upload(client, [missing, str(good)])
 
         assert uploaded == [str(good)]
-        assert client.files_upload_v2.await_count == 1
+        assert client.files_getUploadURLExternal.await_count == 1
+        (data,) = _completes(client)
+        assert [f["title"] for f in json.loads(data["files"])] == ["good.png"]
+
+    def test_skips_file_whose_upload_fails(self, tmp_path):
+        a, b = tmp_path / "a.png", tmp_path / "b.png"
+        a.write_bytes(b"A")
+        b.write_bytes(b"B")
+        client = _upload_client()
+
+        uploaded, _ = _upload(client, [str(a), str(b)], FakeUploadSession(fail_urls={"u1"}))
+
+        assert uploaded == [str(b)]
+        (data,) = _completes(client)
+        assert [f["id"] for f in json.loads(data["files"])] == ["F2"]
+
+    def test_more_files_than_one_message_holds_spill_over(self, tmp_path):
+        n = attachments.MAX_FILES_PER_MESSAGE + 2
+        paths = []
+        for i in range(n):
+            p = tmp_path / f"f{i}.txt"
+            p.write_bytes(b"x")
+            paths.append(str(p))
+        client = _upload_client()
+
+        uploaded, blocks_posted = _upload(client, paths, blocks=[{"type": "markdown", "text": "x"}])
+
+        assert uploaded == paths
+        assert blocks_posted is True
+        first, second = _completes(client)
+        assert len(json.loads(first["files"])) == attachments.MAX_FILES_PER_MESSAGE
+        assert len(json.loads(second["files"])) == 2
+        assert "blocks" in first and "blocks" not in second  # text rides on the first
+
+    def test_nothing_uploaded_means_blocks_not_posted(self, tmp_path):
+        client = _upload_client()
+
+        uploaded, blocks_posted = _upload(
+            client, [str(tmp_path / "nope.png")], blocks=[{"type": "markdown", "text": "x"}]
+        )
+
+        assert (uploaded, blocks_posted) == ([], False)
+        client.api_call.assert_not_awaited()
 
     def test_empty_paths_no_upload(self):
-        client = AsyncMock()
-        uploaded = asyncio.run(upload_files(client, channel="C1", thread_ts="T", paths=[]))
-        assert uploaded == []
-        client.files_upload_v2.assert_not_awaited()
+        client = _upload_client()
+        assert _upload(client, []) == ([], False)
+        client.files_getUploadURLExternal.assert_not_awaited()
+        client.api_call.assert_not_awaited()

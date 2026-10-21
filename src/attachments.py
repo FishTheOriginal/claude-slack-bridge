@@ -5,13 +5,15 @@ The daemon (which holds the bot token) uses these helpers to:
   * INBOUND: download files a user attached in Slack (``url_private``) to a
     per-thread temp dir, so the local paths can be injected into Claude's prompt.
   * OUTBOUND: parse the agent's ``@@attach <abs_path>`` markers out of its reply,
-    upload each existing path into the thread, and post the remaining text.
+    upload the existing paths into the thread with the remaining text, so the
+    reply and its files land as one message.
 
 The ``claude -p`` subprocess never has the bot token (it is stripped from its
 env in ``claude_handler._run_claude``), so ALL Slack file I/O lives here and is
 driven by the daemon, not the subprocess.
 """
 
+import json
 import logging
 import os
 import re
@@ -111,32 +113,102 @@ def parse_attach_markers(reply: str) -> tuple[str, list[str]]:
     return "\n".join(kept).strip(), paths
 
 
+# Slack shows at most 10 files on one message; more spill into follow-up ones.
+MAX_FILES_PER_MESSAGE = 10
+
+
 async def upload_files(
     slack_client: Any,
     channel: str,
     thread_ts: str,
     paths: list[str],
-) -> list[str]:
-    """``files_upload_v2`` each EXISTING path into the thread.
+    *,
+    blocks: list[dict] | None = None,
+    session_factory: Callable[[], Any] | None = None,
+) -> tuple[list[str], bool]:
+    """Upload each EXISTING path into the thread, together in as few messages as possible.
 
-    Non-existent paths are skipped (logged). Returns the paths actually uploaded.
-    Per-file upload errors are logged and skipped, not raised.
+    Slack's external upload, step by step: reserve each file
+    (``files.getUploadURLExternal``), send its bytes, then share them all with
+    ONE ``files.completeUploadExternal`` per ``MAX_FILES_PER_MESSAGE`` files.
+    *blocks* (the reply text) ride on the first share, so the text and its files
+    land as one message. ``files_upload_v2`` is not used: it sends ``blocks`` in
+    the query string, which Slack refuses past a couple of KB.
+
+    Returns ``(uploaded_paths, blocks_posted)``. When Slack refuses the blocks the
+    files are shared without them and ``blocks_posted`` is False, so the caller
+    posts the text itself. Missing paths and per-file upload errors are logged
+    and skipped, not raised.
     """
+    reserved: list[tuple[str, str]] = []  # (path, file_id)
+    make_session = session_factory or aiohttp.ClientSession
+    async with make_session() as session:
+        for path in paths:
+            if not os.path.isfile(path):
+                logger.warning("@@attach path does not exist — skipping: %s", path)
+                continue
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                ticket = await slack_client.files_getUploadURLExternal(
+                    filename=os.path.basename(path), length=len(data)
+                )
+                async with session.post(ticket["upload_url"], data=data) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"status {resp.status}")
+            except Exception as exc:
+                logger.warning("Upload of %s failed (%s) — skipping.", path, exc)
+                continue
+            reserved.append((path, ticket["file_id"]))
+
     uploaded: list[str] = []
-    for path in paths:
-        if not os.path.isfile(path):
-            logger.warning("@@attach path does not exist — skipping: %s", path)
-            continue
+    blocks_posted = False
+    for i in range(0, len(reserved), MAX_FILES_PER_MESSAGE):
+        batch = reserved[i:i + MAX_FILES_PER_MESSAGE]
         try:
-            await slack_client.files_upload_v2(
-                channel=channel,
-                thread_ts=thread_ts,
-                file=path,
-                filename=os.path.basename(path),
+            posted = await _share(
+                slack_client, batch, channel, thread_ts, blocks if i == 0 else None
             )
         except Exception as exc:
-            logger.warning("Upload of %s failed (%s) — skipping.", path, exc)
+            logger.warning(
+                "Sharing %s failed (%s) — skipping.", ", ".join(p for p, _ in batch), exc
+            )
             continue
-        uploaded.append(path)
-        logger.info("Uploaded %s to thread %s", path, thread_ts)
-    return uploaded
+        blocks_posted = blocks_posted or posted
+        for path, _ in batch:
+            uploaded.append(path)
+            logger.info("Uploaded %s to thread %s", path, thread_ts)
+    return uploaded, blocks_posted
+
+
+async def _share(
+    slack_client: Any,
+    batch: list[tuple[str, str]],
+    channel: str,
+    thread_ts: str,
+    blocks: list[dict] | None,
+) -> bool:
+    """Post the reserved ``(path, file_id)`` *batch* as ONE message in the thread.
+
+    *blocks*, when given, go above the files. Returns whether they went out: when
+    Slack refuses them the files are shared without them (a second refusal
+    raises). Sent as a POST body (``data=``) so a long reply fits.
+    """
+    data = {
+        "files": json.dumps([{"id": fid, "title": os.path.basename(p)} for p, fid in batch]),
+        "channel_id": channel,
+        "thread_ts": thread_ts,
+    }
+    if blocks:
+        try:
+            await slack_client.api_call(
+                "files.completeUploadExternal", data={**data, "blocks": json.dumps(blocks)}
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Slack refused the reply text with the files (%s) — sharing them without it.",
+                exc,
+            )
+    await slack_client.api_call("files.completeUploadExternal", data=data)
+    return False

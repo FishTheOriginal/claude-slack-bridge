@@ -593,20 +593,32 @@ class SlackDaemon:
         self, channel: str, thread_ts: str, response: str,
         footer_blocks: "list[dict] | None" = None,
     ) -> None:
-        """Upload any ``@@attach`` files from *response*, then post the rest.
+        """Post *response* with its ``@@attach`` files, the text and files as ONE message.
 
-        Marker lines are parsed out, existing paths are ``files_upload_v2``'d into
-        the thread, and the cleaned text is posted via ``_post_response``. When no
-        text remains after stripping, no text message is posted. *footer_blocks* is
-        the run summary (changed files + meta) appended below the last reply chunk.
+        Marker lines are parsed out and the text split into markdown pieces, with
+        *footer_blocks* (the run summary: changed files + meta) under the last
+        one. All but the last piece are posted as usual; the last one goes out on
+        the file upload itself. If Slack would not take it there (or no file made
+        it), that piece is posted on its own. No text left: the files carry just
+        the footer.
         """
         text, paths = attachments.parse_attach_markers(response)
-        if paths:
-            await attachments.upload_files(
-                self._app.client, channel=channel, thread_ts=thread_ts, paths=paths
-            )
-        if text:
-            await self._post_response(channel, thread_ts, text, footer_blocks=footer_blocks)
+        if not paths:
+            if text:
+                await self._post_response(channel, thread_ts, text, footer_blocks=footer_blocks)
+            return
+        payloads = build_markdown_payloads(text) if text else []
+        if footer_blocks and payloads:
+            payloads[-1].setdefault("blocks", []).extend(footer_blocks)
+        last = payloads.pop() if payloads else None
+        for payload in payloads:
+            await self._post_payload(channel, thread_ts, payload)
+        _, text_posted = await attachments.upload_files(
+            self._app.client, channel=channel, thread_ts=thread_ts, paths=paths,
+            blocks=last["blocks"] if last else footer_blocks or None,
+        )
+        if last and not text_posted:
+            await self._post_payload(channel, thread_ts, last)
 
     async def _add_stop_reaction(self, channel: str, trigger_ts: str) -> None:
         """Add the 🛑 reaction marking a run as stoppable. Best-effort."""
@@ -641,24 +653,28 @@ class SlackDaemon:
         if footer_blocks and payloads:
             payloads[-1].setdefault("blocks", []).extend(footer_blocks)
         for payload in payloads:
-            try:
-                await self._app.client.chat_postMessage(
-                    channel=channel, thread_ts=thread_ts, **payload
-                )
-            except SlackApiError as exc:
-                # Slack rejects markdown blocks whose tables exceed 10k chars
-                # (and a few other block limits). Fall back to plain text so the
-                # content is still delivered instead of silently dropped.
-                if exc.response.get("error") != "invalid_blocks":
-                    raise
-                logger.warning(
-                    "markdown block rejected (%s); posting as text",
-                    exc.response.get("error"),
-                )
-                await self._app.client.chat_postMessage(
-                    channel=channel, thread_ts=thread_ts,
-                    text=payload["blocks"][0]["text"], mrkdwn=True,
-                )
+            await self._post_payload(channel, thread_ts, payload)
+
+    async def _post_payload(self, channel: str, thread_ts: str, payload: dict) -> None:
+        """``chat_postMessage`` one piece from ``build_markdown_payloads``."""
+        try:
+            await self._app.client.chat_postMessage(
+                channel=channel, thread_ts=thread_ts, **payload
+            )
+        except SlackApiError as exc:
+            # Slack rejects markdown blocks whose tables exceed 10k chars
+            # (and a few other block limits). Fall back to plain text so the
+            # content is still delivered instead of silently dropped.
+            if exc.response.get("error") != "invalid_blocks":
+                raise
+            logger.warning(
+                "markdown block rejected (%s); posting as text",
+                exc.response.get("error"),
+            )
+            await self._app.client.chat_postMessage(
+                channel=channel, thread_ts=thread_ts,
+                text=payload["blocks"][0]["text"], mrkdwn=True,
+            )
 
     async def _handle_session_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
