@@ -1,19 +1,31 @@
 {
-  "_comment": "Context window (max input tokens) per model, for the live-status 'ctx used/window' readout. Keys are matched as substrings of the model id (e.g. 'opus' matches claude-opus-4-8). Edit as models change; 'default' is used when no key matches.",
+  "_comment": "Context window (max input tokens) per model, for the live-status 'ctx used/window' readout. Keys are matched as substrings of the model id and the longest match wins (e.g. 'haiku-4' beats 'haiku' for claude-haiku-4-5). A bare family key is also what a bare pick name like 'haiku' resolves to, so keep it on the current generation. Edit as models change; 'default' is used when no key matches.",
   "default": 200000,
   "windows": {
-    "haiku": 200000,
+    "haiku": 1000000,
+    "haiku-4": 200000,
     "fable": 1000000,
     "mythos": 1000000,
     "opus": 1000000,
-    "sonnet": 1000000
+    "opus-4-5": 200000,
+    "sonnet": 1000000,
+    "sonnet-4-5": 200000
   },
-  "_prices_comment": "USD per 1M tokens (input, output). Cache read billed ~0.1x input, cache write ~1.25x input — applied automatically to the estimate. Keys matched as substrings of the model id.",
+  "_prices_comment": "USD per 1M tokens: in, out, cache_read (cache hits; defaults to 0.1x in). Cache writes bill 1.25x in (5-minute) or 2x in (1-hour) — applied automatically to the estimate. 'long' is a tier for prompts over 'over' tokens (input + cache read + cache write). Keys matched as substrings of the model id, longest match wins.",
   "prices": {
-    "haiku": {"in": 1, "out": 5},
-    "fable": {"in": 10, "out": 50},
-    "mythos": {"in": 10, "out": 50},
-    "opus": {"in": 5, "out": 25},
-    "sonnet": {"in": 3, "out": 15}
+    "fable": {"in": 10, "out": 50, "cache_read": 1},
+    "fable-5-1": {"in": 10, "out": 50, "cache_read": 0.25},
+    "fable-5-2": {"in": 8, "out": 40, "cache_read": 0.2},
+    "mythos": {"in": 10, "out": 50, "cache_read": 1},
+    "mythos-5-1": {"in": 10, "out": 50, "cache_read": 0.25},
+    "mythos-5-2": {"in": 8, "out": 40, "cache_read": 0.2},
+    "opus": {"in": 5, "out": 25, "cache_read": 0.5},
+    "opus-5-5": {"in": 4, "out": 20, "cache_read": 0.2},
+    "sonnet": {"in": 3, "out": 15, "cache_read": 0.3},
+    "sonnet-5": {"in": 2, "out": 10, "cache_read": 0.2},
+    "sonnet-5-5": {"in": 2, "out": 10, "cache_read": 0.1},
+    "haiku": {"in": 1, "out": 5, "cache_read": 0.1},
+    "haiku-5-5": {"in": 0.1, "out": 0.5, "cache_read": 0.01,
+                  "long": {"over": 100000, "in": 0.5, "out": 2.5, "cache_read": 0.05}}
   }
 }

@@ -161,8 +161,47 @@ def test_tracker_ctx_uses_per_model_window():
 def test_model_context_loaded_from_config_with_fallback():
     assert _model_context("claude-opus-4-8") == 1_000_000   # 1M families
     assert _model_context("claude-sonnet-4-6") == 1_000_000
-    assert _model_context("claude-haiku-4-5") == 200_000    # 200K
+    assert _model_context("claude-fable-5-2") == 1_000_000
+    assert _model_context("claude-haiku-5-5") == 1_000_000  # Haiku 5.5 is 1M ...
+    assert _model_context("haiku") == 1_000_000             # ... and is what the alias runs
+    assert _model_context("claude-haiku-4-5") == 200_000    # longest key wins: haiku-4
+    assert _model_context("claude-sonnet-4-5-20250929") == 200_000
     assert _model_context("some-unknown-model") == _DEFAULT_CONTEXT
+
+
+def test_model_config_file_matches_builtins():
+    # model_context.json and the built-in fallback describe the same models.
+    windows, default = claude_handler._load_model_context()
+    assert windows == claude_handler._BUILTIN_MODEL_CONTEXT and default == 200_000
+    assert claude_handler._load_model_prices() == claude_handler._BUILTIN_MODEL_PRICES
+
+
+@pytest.mark.parametrize("model,price", [
+    ("claude-fable-5-2", (8, 40, 0.2)), ("claude-fable-5-1", (10, 50, 0.25)),
+    ("claude-fable-5", (10, 50, 1)), ("claude-mythos-5-2", (8, 40, 0.2)),
+    ("claude-opus-5-5", (4, 20, 0.2)), ("claude-opus-5", (5, 25, 0.5)),
+    ("claude-opus-4-8", (5, 25, 0.5)), ("claude-sonnet-5-5", (2, 10, 0.1)),
+    ("claude-sonnet-5", (2, 10, 0.2)), ("claude-sonnet-4-6", (3, 15, 0.3)),
+    ("claude-haiku-5-5", (0.1, 0.5, 0.01)), ("claude-haiku-4-5-20251001", (1, 5, 0.1)),
+])
+def test_model_price_longest_key_wins(model, price):
+    assert claude_handler._model_price(model)[:3] == price
+
+
+def test_call_cost_haiku_long_prompt_tier_and_cache_write_ttl():
+    cost = claude_handler._call_cost
+    # Haiku 5.5: a prompt up to 100K bills the base rate, over it the long tier.
+    assert cost("claude-haiku-5-5", {"input_tokens": 100_000}) == pytest.approx(0.01)
+    over = {"input_tokens": 1_000, "cache_read_input_tokens": 100_000, "output_tokens": 1_000}
+    assert cost("claude-haiku-5-5", over) == pytest.approx((1_000 * 0.5 + 100_000 * 0.05 + 1_000 * 2.5) / 1e6)
+    assert cost("claude-haiku-5-5", over, tiered=False) == pytest.approx(
+        (1_000 * 0.1 + 100_000 * 0.01 + 1_000 * 0.5) / 1e6)
+    # Cache writes: 1.25× input when 5-minute, 2× when the split says 1-hour.
+    write = {"cache_creation_input_tokens": 1_000_000}
+    assert cost("claude-opus-5-5", write) == pytest.approx(5.0)
+    write["cache_creation"] = {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 1_000_000}
+    assert cost("claude-opus-5-5", write) == pytest.approx(8.0)
+    assert cost("some-unknown-model", write) is None
 
 
 def test_model_context_falls_back_when_config_missing(monkeypatch, tmp_path):
@@ -170,6 +209,7 @@ def test_model_context_falls_back_when_config_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_handler, "_MODEL_CONTEXT_CONFIG", tmp_path / "nope.json")
     windows, default = claude_handler._load_model_context()
     assert windows["opus"] == 1_000_000 and default == 200_000
+    assert claude_handler._load_model_prices()["fable-5-2"].inp == 8.0
 
 
 def test_tracker_model_from_assistant_skips_synthetic():
@@ -222,6 +262,25 @@ def test_tracker_cost_estimate_format():
     small.ingest({"type": "assistant", "message": {"model": "claude-opus-4-8", "usage": {
         "input_tokens": 12000, "output_tokens": 4200, "cache_read_input_tokens": 368000}, "content": []}})
     assert "($0.35)" in small.snapshot(now=1.0).meta
+
+
+def test_tracker_cost_sums_each_call_at_its_own_tier():
+    # Two Haiku 5.5 calls: one under the 100K threshold, one over — each priced alone.
+    t = _ProgressTracker(start=0.0)
+    t.ingest({"type": "system", "subtype": "init", "model": "claude-haiku-5-5"})
+    t.ingest({"type": "assistant", "message": {"usage": {
+        "input_tokens": 50_000, "output_tokens": 10_000}, "content": []}})
+    t.ingest({"type": "assistant", "message": {"usage": {
+        "input_tokens": 200_000, "output_tokens": 10_000}, "content": []}})
+    # (50k×0.1 + 10k×0.5) + (200k×0.5 + 10k×2.5) = 0.01 + 0.125
+    assert "($0.14)" in t.snapshot(now=1.0).meta
+
+
+def test_tracker_no_cost_for_unknown_model():
+    t = _ProgressTracker(start=0.0)
+    t.ingest({"type": "assistant", "message": {"model": "mystery-1", "usage": {
+        "input_tokens": 1000, "output_tokens": 100}, "content": []}})
+    assert "$" not in t.snapshot(now=1.0).meta
 
 
 def test_tracker_idle_hint_at_top_when_quiet():

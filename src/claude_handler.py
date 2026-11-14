@@ -345,27 +345,50 @@ _FILES_MAX = 99
 # Status icon per todo state (no interactive checkboxes in a posted message).
 _TODO_ICON = {"completed": "✅", "in_progress": "🔄", "pending": "⬜"}
 # Context-window sizes (max input tokens) for the "ctx used/window" readout,
-# keyed by model substring. Loaded from model_context.json at the repo root so
+# keyed by model substring (the longest key found in the id wins, so
+# ``haiku-4`` beats ``haiku``). Loaded from model_context.json at the repo root so
 # they can be updated without a code change; the built-in map below is the
 # fallback when the file is missing or malformed.
 _MODEL_CONTEXT_CONFIG = Path(__file__).parent.parent / "model_context.json"
 _BUILTIN_MODEL_CONTEXT = {
-    "haiku": 200_000,
+    "haiku": 1_000_000,
+    "haiku-4": 200_000,
     "fable": 1_000_000,
     "mythos": 1_000_000,
     "opus": 1_000_000,
+    "opus-4-5": 200_000,
     "sonnet": 1_000_000,
+    "sonnet-4-5": 200_000,
 }
 
 
-# USD per 1M tokens (input, output) by model substring; fallback when the file
-# has no prices. Cache read ≈ 0.1× input, cache write ≈ 1.25× input.
+class _Price(NamedTuple):
+    """USD per 1M tokens for one model; ``long`` is the tier for prompts over ``long_over``."""
+
+    inp: float
+    out: float
+    cache_read: float
+    long_over: int = 0
+    long: "_Price | None" = None
+
+
+# Prices by model substring, longest key wins (``fable-5-2`` beats ``fable``);
+# fallback when the file has no prices. Cache writes bill 1.25× input (5-minute
+# TTL) or 2× (1-hour), per the usage's cache_creation split.
 _BUILTIN_MODEL_PRICES = {
-    "haiku": (1.0, 5.0),
-    "fable": (10.0, 50.0),
-    "mythos": (10.0, 50.0),
-    "opus": (5.0, 25.0),
-    "sonnet": (3.0, 15.0),
+    "fable": _Price(10.0, 50.0, 1.0),
+    "fable-5-1": _Price(10.0, 50.0, 0.25),
+    "fable-5-2": _Price(8.0, 40.0, 0.2),
+    "mythos": _Price(10.0, 50.0, 1.0),
+    "mythos-5-1": _Price(10.0, 50.0, 0.25),
+    "mythos-5-2": _Price(8.0, 40.0, 0.2),
+    "opus": _Price(5.0, 25.0, 0.5),
+    "opus-5-5": _Price(4.0, 20.0, 0.2),
+    "sonnet": _Price(3.0, 15.0, 0.3),
+    "sonnet-5": _Price(2.0, 10.0, 0.2),
+    "sonnet-5-5": _Price(2.0, 10.0, 0.1),
+    "haiku": _Price(1.0, 5.0, 0.1),
+    "haiku-5-5": _Price(0.1, 0.5, 0.01, 100_000, _Price(0.5, 2.5, 0.05)),
 }
 
 
@@ -383,13 +406,22 @@ def _load_model_context() -> tuple[dict[str, int], int]:
     return dict(_BUILTIN_MODEL_CONTEXT), 200_000
 
 
-def _load_model_prices() -> dict[str, tuple[float, float]]:
-    """Return {substring: (in_price, out_price)} from model_context.json, or built-ins."""
+def _parse_price(v: dict) -> _Price:
+    """A model_context.json price entry; cache_read defaults to 0.1× input."""
+    inp = float(v["in"])
+    tier = v.get("long")
+    long = _parse_price(tier) if isinstance(tier, dict) else None
+    return _Price(inp, float(v["out"]), float(v.get("cache_read", inp * 0.1)),
+                  int(tier["over"]) if long else 0, long)
+
+
+def _load_model_prices() -> dict[str, _Price]:
+    """Return {substring: price} from model_context.json, or built-ins."""
     try:
         with open(_MODEL_CONTEXT_CONFIG) as f:
             cfg = json.load(f)
         prices = {
-            str(k).lower(): (float(v["in"]), float(v["out"]))
+            str(k).lower(): _parse_price(v)
             for k, v in (cfg.get("prices") or {}).items()
             if isinstance(v, dict) and "in" in v and "out" in v
         }
@@ -418,33 +450,42 @@ def _short_model(model: str) -> str:
     return model[len("claude-"):] if model.startswith("claude-") else model
 
 
+def _match_model(table: dict, model: str | None) -> Any:
+    """*table*'s value for the longest key found in *model* (``fable-5-2`` beats ``fable``), else None."""
+    m = (model or "").lower()
+    keys = [k for k in table if k in m]
+    return table[max(keys, key=len)] if keys else None
+
+
 def _model_context(model: str) -> int:
-    m = (model or "").lower()
-    for key, size in _MODEL_CONTEXT.items():
-        if key in m:
-            return size
-    return _DEFAULT_CONTEXT
+    return _match_model(_MODEL_CONTEXT, model) or _DEFAULT_CONTEXT
 
 
-def _model_price(model: str) -> "tuple[float, float] | None":
-    """(input, output) USD per 1M tokens for *model*, or None if unknown."""
-    m = (model or "").lower()
-    for key, price in _MODEL_PRICES.items():
-        if key in m:
-            return price
-    return None
+def _model_price(model: str) -> "_Price | None":
+    """USD per 1M tokens for *model*, or None if unknown."""
+    return _match_model(_MODEL_PRICES, model)
 
 
-def _estimate_cost(model: str, tok_in: int, tok_out: int, cache_r: int, cache_c: int) -> "float | None":
-    """Rough USD cost from token usage; None when the model price is unknown.
+def _call_cost(model: str, u: dict, *, tiered: bool = True) -> "float | None":
+    """Rough USD cost of one API call from its usage; None when the model price is unknown.
 
-    Cache reads bill ~0.1× input, cache writes ~1.25× input.
+    A prompt (input + cache read + cache write) over the model's long tier
+    threshold bills at that tier — pass ``tiered=False`` for summed usage, whose
+    size says nothing about any one prompt.
     """
     price = _model_price(model)
     if price is None:
         return None
-    pin, pout = price
-    return (tok_in * pin + tok_out * pout + cache_r * pin * 0.1 + cache_c * pin * 1.25) / 1_000_000
+    tok_in = u.get("input_tokens") or 0
+    cache_r = u.get("cache_read_input_tokens") or 0
+    cache_c = u.get("cache_creation_input_tokens") or 0
+    if tiered and price.long and tok_in + cache_r + cache_c > price.long_over:
+        price = price.long
+    split = u.get("cache_creation")
+    c1h = min((split.get("ephemeral_1h_input_tokens") or 0) if isinstance(split, dict) else 0, cache_c)
+    write = (cache_c - c1h) * 1.25 + c1h * 2.0
+    return (tok_in * price.inp + (u.get("output_tokens") or 0) * price.out
+            + cache_r * price.cache_read + write * price.inp) / 1_000_000
 
 
 def _fmt_cost(usd: float) -> str:
@@ -510,6 +551,7 @@ class _ProgressTracker:
         self._tok_out = 0
         self._tok_cache_r = 0                # cache READ tokens (reused context)
         self._tok_cache_c = 0                # cache CREATION tokens
+        self._cost: "float | None" = None    # USD estimate summed per call; None until priced
         self._ctx_last = 0                   # prompt size of the most recent call
         self._dirty = False
 
@@ -533,12 +575,12 @@ class _ProgressTracker:
         if etype == "assistant":
             self._turns += 1
             message = event.get("message") or {}
-            usage = message.get("usage")
-            if isinstance(usage, dict):
-                self._add_usage(usage)
             model = message.get("model")
             if model and model != "<synthetic>":  # real id, e.g. claude-opus-4-8
                 self._model = model
+            usage = message.get("usage")
+            if isinstance(usage, dict):
+                self._add_usage(usage)
             for block in message.get("content", []) or []:
                 if isinstance(block, dict):
                     self._ingest_assistant_block(block)
@@ -564,10 +606,13 @@ class _ProgressTracker:
                 self._turns = nt
             usage = event.get("usage")
             if isinstance(usage, dict) and self._tok_out == 0:
-                self._add_usage(usage)  # fallback when per-turn usage was absent
+                self._add_usage(usage, tiered=False)  # fallback when per-turn usage was absent
             self._dirty = True
 
-    def _add_usage(self, u: dict) -> None:
+    def _add_usage(self, u: dict, *, tiered: bool = True) -> None:
+        cost = _call_cost(self._model, u, tiered=tiered)
+        if cost is not None:
+            self._cost = (self._cost or 0.0) + cost
         self._tok_in += u.get("input_tokens") or 0
         self._tok_out += u.get("output_tokens") or 0
         self._tok_cache_r += u.get("cache_read_input_tokens") or 0
@@ -720,11 +765,8 @@ class _ProgressTracker:
             f"🪙 ↑{_fmt_tokens(self._tok_in)} ↓{_fmt_tokens(self._tok_out)}"
             f" ⚡{_fmt_tokens(self._tok_cache_r)}"
         )
-        cost = _estimate_cost(
-            self._model, self._tok_in, self._tok_out, self._tok_cache_r, self._tok_cache_c
-        )
-        if cost is not None:
-            s += f" ({_fmt_cost(cost)})"   # 🪙 ↑12k ↓4.2k ⚡368k ($22)
+        if self._cost is not None:
+            s += f" ({_fmt_cost(self._cost)})"   # 🪙 ↑12k ↓4.2k ⚡368k ($22)
         return s
 
     def _meta(self, elapsed: str) -> str:
