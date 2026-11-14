@@ -113,7 +113,8 @@ def test_invalid_model_names(name):
 
 
 def test_model_window_known_and_unknown():
-    assert _model_window("haiku") == 200_000
+    assert _model_window("haiku") == 1_000_000             # the alias runs Haiku 5.5
+    assert _model_window("claude-haiku-4-5") == 200_000    # longest key wins: haiku-4
     assert _model_window("opus[1m]") == 1_000_000
     assert _model_window("opusplan") == 1_000_000          # "opus" substring
     assert _model_window("best") is None                     # unknown family: can't judge
@@ -298,10 +299,11 @@ class TestRefusals:
         assert len(h.runs) == 1 and "T1" not in h._thread_model
 
     def test_context_guard_refuses_small_window(self, tmp_path, env):
-        h = with_thread(make(tmp_path, env, replies=["@@model thread haiku"]), tmp_path)
+        h = with_thread(make(tmp_path, env, replies=["@@model thread claude-haiku-4-5"]), tmp_path)
         h._thread_ctx["T1"] = 450_000
         reply = asyncio.run(h.handle_thread_reply("C1", "T1", "hi"))
-        assert reply == "Can't switch to haiku: this thread's context is ~450k tokens, more than haiku's 200k window."
+        assert reply == "Can't switch to claude-haiku-4-5: this thread's context is ~450k tokens, " \
+                        "more than claude-haiku-4-5's 200k window."
         assert len(h.runs) == 1 and "T1" not in h._thread_model
 
     def test_context_guard_allows_big_window_and_unknown_family(self, tmp_path, env):
@@ -430,19 +432,19 @@ class TestSwitchThatCannotRun:
 
 class TestChannelPickVsBigThread:
     def test_big_thread_does_not_inherit_a_too_small_channel_pick(self, tmp_path, env):
-        h = make(tmp_path, env, replies=[], mapping={"C1": {"path": str(tmp_path), "model": "haiku"}})
+        h = make(tmp_path, env, replies=[], mapping={"C1": {"path": str(tmp_path), "model": "claude-haiku-4-5"}})
         h._thread_ctx["T1"] = 450_000
         assert h._effective_model("T1", "C1") is None
-        assert h._effective_model("T2", "C1") == "haiku"
+        assert h._effective_model("T2", "C1") == "claude-haiku-4-5"
 
     def test_channel_pick_from_big_thread_is_recorded_with_note(self, tmp_path, env):
-        h = with_thread(make(tmp_path, env, replies=["@@model channel haiku\nDone.", "did X"],
+        h = with_thread(make(tmp_path, env, replies=["@@model channel claude-haiku-4-5\nDone.", "did X"],
                              mapping={"C1": str(tmp_path)}), tmp_path)
         h._thread_ctx["T1"] = 450_000
-        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku the default, then do X"))
-        assert reply == "did X\n🧠 Default model for this channel: haiku (was the default model) — say " \
+        reply = asyncio.run(h.handle_thread_reply("C1", "T1", "make haiku 4.5 the default, then do X"))
+        assert reply == "did X\n🧠 Default model for this channel: claude-haiku-4-5 (was the default model) — say " \
                         "\"back to the default model for this channel\" to undo.\n" \
-                        "haiku is now this channel's default, but this thread stays put: " \
-                        "its context is ~450k tokens, more than haiku's 200k window."
-        assert json.loads(env.read_text()) == {"C1": {"path": str(tmp_path), "model": "haiku"}}
+                        "claude-haiku-4-5 is now this channel's default, but this thread stays put: " \
+                        "its context is ~450k tokens, more than claude-haiku-4-5's 200k window."
+        assert json.loads(env.read_text()) == {"C1": {"path": str(tmp_path), "model": "claude-haiku-4-5"}}
         assert [model_flag(r["cmd"]) for r in h.runs] == [None, None]  # re-run answers the task

@@ -14,6 +14,7 @@ One page for people who drive Claude Code from Slack. The bot works inside the p
 
 - **Model for this thread:** `@claude-bot use Fable for this thread` (also `opus`, `sonnet`, `haiku`). Undo: `@claude-bot back to the default model`.
 - **Default for the whole channel:** `@claude-bot make Haiku this channel's default`; undo with `back to the default model for this channel`.
+- **Which model a name runs:** `fable`, `opus`, `sonnet` and `haiku` run the newest of that line the bot's Claude CLI knows (Nov 2026: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5). For an exact version give its id, e.g. `use claude-haiku-4-5 for this thread`. Mythos has no short name: `claude-mythos-5-2`, and only with access.
 - **Effort** is how hard it thinks: `low`, `medium`, `high`, `xhigh` or `max`. Same phrases: `use xhigh for this thread`, `make high this channel's default effort`, `back to the default effort`. `max` is for a thread or a single message, never a channel.
 - **@-mention the bot in the message that asks.** A thread reply without the mention never changes the thread's or channel's model or effort, so you can discuss levels freely; a new thread's first message always carries the mention.
 - **Confirmation:** after a change the reply ends with one line per change, e.g. `🎚️ Effort for this thread: xhigh (was high) — say "back to the default effort" to undo.` If a change couldn't be applied, a note says why instead.
