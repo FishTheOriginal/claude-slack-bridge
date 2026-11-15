@@ -155,6 +155,18 @@ def _reply_footer_blocks(reporter: "Any | None") -> list[dict]:
     return blocks
 
 
+def _blocks_fallback_text(blocks: list[dict]) -> str:
+    """The plain ``text`` for a message of section/context *blocks* (notifications)."""
+    parts: list[str] = []
+    for block in blocks:
+        if isinstance(block.get("text"), dict):
+            parts.append(block["text"].get("text", ""))
+        for element in block.get("elements", []):
+            if isinstance(element, dict) and element.get("text"):
+                parts.append(element["text"])
+    return "\n".join(p for p in parts if p)
+
+
 class _ProgressReporter:
     """Posts and live-edits ONE Slack status message for a running Claude job.
 
@@ -606,12 +618,13 @@ class SlackDaemon:
     ) -> None:
         """Post *response* with its ``@@attach`` files, the text and files as ONE message.
 
-        Marker lines are parsed out and the text split into markdown pieces, with
-        *footer_blocks* (the run summary: changed files + meta) under the last
-        one. All but the last piece are posted as usual; the last one goes out on
-        the file upload itself. If Slack would not take it there (or no file made
-        it), that piece is posted on its own. No text left: the files carry just
-        the footer.
+        Marker lines are parsed out and the text split into markdown pieces. All
+        but the last piece are posted as usual; the last one goes out on the file
+        upload itself. If Slack would not take it there (or no file made it),
+        that piece is posted on its own, with *footer_blocks* (the run summary:
+        changed files + meta) under it. Otherwise the footer follows the files as
+        its own message: Slack keeps non-rich-text blocks on a file message but
+        does not show them, so the grey meta line would be lost there.
         """
         # A logged-out CLI answers with a fixed line: post it, then the sign-in link.
         asyncio.create_task(self._reauth.start_if_logged_out(channel, thread_ts, response))
@@ -621,17 +634,34 @@ class SlackDaemon:
                 await self._post_response(channel, thread_ts, text, footer_blocks=footer_blocks)
             return
         payloads = build_markdown_payloads(text) if text else []
-        if footer_blocks and payloads:
-            payloads[-1].setdefault("blocks", []).extend(footer_blocks)
         last = payloads.pop() if payloads else None
         for payload in payloads:
             await self._post_payload(channel, thread_ts, payload)
         _, text_posted = await attachments.upload_files(
             self._app.client, channel=channel, thread_ts=thread_ts, paths=paths,
-            blocks=last["blocks"] if last else footer_blocks or None,
+            blocks=last["blocks"] if last else None,
         )
         if last and not text_posted:
+            if footer_blocks:
+                last.setdefault("blocks", []).extend(footer_blocks)
             await self._post_payload(channel, thread_ts, last)
+        elif footer_blocks:
+            await self._post_footer(channel, thread_ts, footer_blocks)
+
+    async def _post_footer(
+        self, channel: str, thread_ts: str, footer_blocks: list[dict]
+    ) -> None:
+        """Post the run summary on its own, under a reply whose text rode on its files.
+
+        Best-effort: the reply and files are already out, so a failure is logged.
+        """
+        try:
+            await self._app.client.chat_postMessage(
+                channel=channel, thread_ts=thread_ts, blocks=footer_blocks,
+                text=_blocks_fallback_text(footer_blocks),
+            )
+        except Exception as exc:
+            logger.warning("Failed to post the reply footer in %s: %s", thread_ts, exc)
 
     async def _add_stop_reaction(self, channel: str, trigger_ts: str) -> None:
         """Add the 🛑 reaction marking a run as stoppable. Best-effort."""
