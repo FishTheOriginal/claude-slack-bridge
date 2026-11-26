@@ -10,6 +10,12 @@ One page for people who drive Claude Code from Slack. The bot works inside the p
 - **Slash commands:** send `@claude-bot /<command> <args>` to run that Claude Code command; in a thread a space before the `/` also works (Slack won't send a message that starts with `/`).
 - **Stop a run:** react 🛑 on the live status message (the bot pre-adds it) or on the message that started the run. The run is killed, `⏹️ Stopped.` is posted and the partial reply is dropped.
 
+## When Claude is logged out
+
+- If the bot's Claude login on the server has ended, the run replies `Not logged in` and the bot follows with `🔑 Claude is logged out` and a **sign-in link**. Open it, approve, and **reply in that thread with the code** the page shows (just the code). `✅ Claude is signed in again` means it worked; send your message again.
+- A wrong or stale code gets a fresh link (3 tries); a link waits 10 minutes. Reply `cancel` to stop, or `@claude-bot reauth` (in a thread: just `reauth`) to get a link at any time.
+- Only one sign-in runs at a time; `reauth` in another thread moves it there. An admin can limit who may do this (`SECURITY_REAUTH_USERS`); by default anyone who can use the bot can.
+
 ## Model and effort
 
 - **Model for this thread:** `@claude-bot use Fable for this thread` (also `opus`, `sonnet`, `haiku`). Undo: `@claude-bot back to the default model`.
