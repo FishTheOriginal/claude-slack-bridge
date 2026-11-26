@@ -31,6 +31,7 @@ from claude_handler import (
     _TIMEOUT_REPLY,
 )
 from crash_recovery import recover_interrupted_runs
+from reauth import ReauthManager
 from security import AccessControl, SecurityConfig
 from slack_markdown import build_markdown_payloads
 
@@ -173,6 +174,8 @@ class SlackDaemon:
         self._bot_user_id: str = ""
 
         self._access_control = AccessControl(SecurityConfig.from_env())
+        # Mechanical CLI re-login from Slack (sign-in link out, pasted code in).
+        self._reauth = ReauthManager(self._app.client)
         self._app.event("message")(self._handle_slack_message)
         self._app.event("app_mention")(self._handle_app_mention)
         self._app.event("reaction_added")(self._handle_reaction_added)
@@ -202,6 +205,14 @@ class SlackDaemon:
         text: str = event.get("text", "")
         raw_files: list[dict] = event.get("files") or []
         event_ts: str = event.get("ts", "")
+
+        # Re-auth: the `reauth` command, or the code pasted into a thread whose
+        # sign-in link is waiting. Handled here, never sent to Claude.
+        if await self._reauth.maybe_handle(
+            channel, thread_ts or event_ts, user_id, text,
+            event_ts=event_ts, top_level=not thread_ts,
+        ):
+            return
 
         # Case 1: Threaded reply WITH a pending MCP session — forward to session.
         if thread_ts:
@@ -404,6 +415,8 @@ class SlackDaemon:
         the thread, and the cleaned text is posted via ``_post_response``. When no
         text remains after stripping, no text message is posted.
         """
+        # A logged-out CLI answers with a fixed line: post it, then the sign-in link.
+        asyncio.create_task(self._reauth.start_if_logged_out(channel, thread_ts, response))
         text, paths = attachments.parse_attach_markers(response)
         if paths:
             await attachments.upload_files(
