@@ -23,6 +23,7 @@ KEYWORDS = {
     "diffs / phone PNG": "phone version",
     "pick confirmation + undo": "to undo",
     "slash commands": "@claude-bot /<command>",
+    "re-auth from Slack": "@claude-bot reauth",
 }
 
 

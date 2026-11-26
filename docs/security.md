@@ -64,8 +64,19 @@ Set the following in `.env` to enable:
 | `SECURITY_ALLOWED_USERS` | No | *(empty)* | Comma-separated Slack user IDs permitted to use the bot (e.g. `U0123ABC,U0456DEF`). |
 | `SECURITY_ALLOWED_CHANNELS` | No | *(empty)* | Comma-separated Slack channel IDs the bot will respond in. |
 | `SECURITY_ADMIN_USERS` | No | *(empty)* | User IDs that bypass the channel allowlist (still subject to the user allowlist). |
+| `SECURITY_REAUTH_USERS` | No | *(empty)* | User IDs that may re-authenticate the Claude CLI from Slack (see below). Empty = everyone who may use the bot. Applies even when `SECURITY_ENABLED` is `false`. |
 | `SECURITY_REJECTION_MESSAGE` | No | `You are not authorized to use this bot.` | Reply sent to unauthorized users. |
 | `SECURITY_LOG_UNAUTHORIZED` | No | `true` | Emit a warning log line on each denial. |
+
+### Re-authenticating the Claude CLI from Slack
+
+When the Claude CLI on the server gets logged out, the daemon handles the sign-in itself, with no model call and no server access:
+
+1. A run that comes back "Not logged in" (or `@bot reauth` at any time) makes the daemon start `claude auth login` and post its sign-in link in the thread.
+2. Open the link, approve, and reply in the thread with the code the page shows.
+3. The daemon feeds the code to the waiting CLI and confirms with `claude auth status`. A rejected code gets a fresh link (up to 3 per flow); a link waits `REAUTH_TIMEOUT_SECONDS` (default 600). Reply `cancel` to stop.
+
+The code signs the bot in as whoever approved the link, so list the trusted user IDs in `SECURITY_REAUTH_USERS` on a shared workspace. One flow runs at a time, since the login is per machine.
 
 ### Flexible vs strict mode
 
