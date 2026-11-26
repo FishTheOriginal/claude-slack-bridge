@@ -69,6 +69,8 @@ class TestPureHelpers:
         assert reauth.looks_logged_out("Not logged in · Please run /login")
         assert reauth.looks_logged_out("  Login expired · Please run /login\n")
         assert not reauth.looks_logged_out("Sure! Here's the fix.")
+        assert reauth.looks_logged_out(
+            "Sorry, I encountered an error processing your request. (Not logged in · Please run /login)")
         # A real answer that quotes the line, or a long one, never triggers.
         assert not reauth.looks_logged_out("The CLI printed: Not logged in")
         assert not reauth.looks_logged_out("Not logged in" + " x" * 200)

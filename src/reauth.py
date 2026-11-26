@@ -34,7 +34,8 @@ _URL_RE = re.compile(r"https://\S+/oauth/authorize\?\S+")
 _CODE_RE = re.compile(r"[\w\-.~#+/=]{20,}")
 _MENTION_RE = re.compile(r"<@[A-Z0-9]+>")
 # What a logged-out `claude -p` answers instead of a reply. Matched only at the
-# start of a short reply, so a real answer that merely quotes one never triggers.
+# start of a short reply (or of its bracketed error reason), so a real answer
+# that merely quotes one never triggers.
 _LOGGED_OUT_STARTS = (
     "not logged in",
     "login expired",
@@ -50,7 +51,10 @@ _AUTH_FAILED = "authentication failed"
 def looks_logged_out(reply: str) -> bool:
     """True when *reply* is the CLI's own "you are logged out" line."""
     text = (reply or "").strip().lower()
-    return len(text) < 200 and text.startswith(_LOGGED_OUT_STARTS)
+    if len(text) >= 300:
+        return False
+    # Verbatim, or as the reason in the bridge's own "error (reason)" reply.
+    return text.startswith(_LOGGED_OUT_STARTS) or any(f"({p}" in text for p in _LOGGED_OUT_STARTS)
 
 
 def allowed_users() -> frozenset[str]:
