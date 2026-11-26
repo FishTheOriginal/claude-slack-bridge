@@ -185,6 +185,15 @@ class TestFlow:
             assert mgr.pending_thread is None and mgr._client.texts()[-1].startswith("⌛")
         run(go())
 
+    def test_a_broken_flow_never_raises_into_message_handling(self, mgr, monkeypatch):
+        async def boom(*a, **k):
+            raise RuntimeError("boom")
+        monkeypatch.setattr(mgr, "start", boom)
+        async def go():
+            assert not await mgr.maybe_handle("C1", "T1", "U1", "reauth", event_ts="1")
+            await mgr.start_if_logged_out("C1", "T1", "Not logged in · Please run /login")
+        run(go())
+
     def test_missing_cli_reports_instead_of_hanging(self, mgr, monkeypatch):
         monkeypatch.setattr(reauth, "CLAUDE_BIN", "/nonexistent/claude")
         async def go():

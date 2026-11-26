@@ -19,6 +19,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -136,6 +137,18 @@ class ReauthManager:
         A top-level message counts only when it @-mentions the bot, like any
         other top-level message; a thread reply needs no mention.
         """
+        try:
+            return await self._maybe_handle(channel, thread_ts, user_id, text,
+                                            event_ts=event_ts, top_level=top_level)
+        except Exception as exc:
+            # Re-auth must never take message handling down with it.
+            logger.error("Re-auth handling failed for %s: %s", thread_ts, exc)
+            return False
+
+    async def _maybe_handle(
+        self, channel: str, thread_ts: str, user_id: str, text: str,
+        *, event_ts: str, top_level: bool,
+    ) -> bool:
         word = _MENTION_RE.sub("", text or "").strip().lower()
         flow = self._flow
         in_flow = flow is not None and flow.thread_ts == thread_ts
@@ -181,13 +194,13 @@ class ReauthManager:
 
     async def start_if_logged_out(self, channel: str, thread_ts: str, reply: str) -> None:
         """Hook for a finished run: start a flow when its reply says logged out."""
-        if not looks_logged_out(reply):
-            # The bridge's own "authentication failed" error reply: ask the CLI.
-            if not (_AUTH_FAILED in (reply or "") and len(reply) < 300) or await logged_in():
-                return
-        if self._flow is not None and self._flow.thread_ts != thread_ts:
-            return      # one notice is enough; don't nag every failing thread
         try:
+            if not looks_logged_out(reply):
+                # The bridge's own "authentication failed" error reply: ask the CLI.
+                if not (_AUTH_FAILED in (reply or "") and len(reply) < 300) or await logged_in():
+                    return
+            if self._flow is not None and self._flow.thread_ts != thread_ts:
+                return      # one notice is enough; don't nag every failing thread
             await self.start(channel, thread_ts)
         except Exception as exc:
             logger.error("Could not start re-auth for %s: %s", thread_ts, exc)
@@ -218,8 +231,15 @@ class ReauthManager:
 
     async def _spawn(self, flow: _Flow) -> "str | None":
         try:
+            # The CLI does not exit when its stdin closes, so a daemon that dies
+            # mid-flow would leave it waiting forever: coreutils `timeout` ends
+            # it regardless (and forwards our SIGTERM to it).
+            cmd = [CLAUDE_BIN, "auth", "login"]
+            guard = shutil.which("timeout")
+            if guard:
+                cmd = [guard, str(int(_timeout() + EXIT_WAIT_SECONDS + 60))] + cmd
             flow.proc = await asyncio.create_subprocess_exec(
-                CLAUDE_BIN, "auth", "login",
+                *cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
@@ -316,7 +336,7 @@ class ReauthManager:
         proc = flow.proc
         if proc is not None and proc.returncode is None:
             try:
-                proc.kill()
+                proc.terminate()    # not kill: `timeout` must pass it on
             except ProcessLookupError:
                 pass
         if flow.reader:
