@@ -42,4 +42,4 @@ One page for people who drive Claude Code from Slack. The bot works inside the p
 
 - While a run works, one message in the thread is updated every ~10 s: `🔄 Working… · live status — not the reply`, the todo list, subagents, the latest actions (newest on top), changed files with +/− lines, errors, then a grey resource line: tools used, tokens (↑ in, ↓ out, ⚡ cache), `$ msg · $ total`, `ctx` used/window (%), turns, elapsed, model, effort and your plan's usage (5h, 7d, a per-model weekly limit).
 - `⏳ idle …` means no activity for a while; a run with none for 30 minutes is stopped.
-- When the reply is posted the status message is removed; the reply carries the changed-files list and the grey line as its footer.
+- When the reply is posted the status message is removed; the reply carries the changed-files list and the grey line as its footer. When the reply has files, that footer comes as its own small message right under them (Slack does not show it on a file message).

@@ -8,7 +8,9 @@ from slack_daemon import SlackDaemon, _meta_context_block, _reply_footer_blocks
 from slack_markdown import build_markdown_payloads
 
 
-def _run_deliver(response, *, upload_return=([], False), footer_blocks=None):
+def _run_deliver(
+    response, *, upload_return=([], False), footer_blocks=None, order=None, post_error=None,
+):
     """Run the REAL _deliver_response with a capturing client and a stubbed
     upload_files. Returns (upload_files mock, chat_postMessage kwargs list).
 
@@ -19,14 +21,23 @@ def _run_deliver(response, *, upload_return=([], False), footer_blocks=None):
     async def _main():
         posts: list[dict] = []
 
+        log = order if order is not None else []
+
         class _C:
             async def chat_postMessage(self, **kw):
+                log.append("post")
+                if post_error is not None:
+                    raise post_error
                 posts.append(kw)
                 return {"ts": "1"}
 
+        async def _upload(*_a, **_kw):
+            log.append("upload")
+            return upload_return
+
         with patch(
             "slack_daemon.attachments.upload_files",
-            new=AsyncMock(return_value=upload_return),
+            new=AsyncMock(side_effect=_upload),
         ) as up:
             d = SlackDaemon(bot_token="xoxb-test", app_token="xapp-test")
             d._app = types.SimpleNamespace(client=_C())  # stub the bolt app's client
@@ -92,31 +103,68 @@ class TestDeliverResponse:
         assert up.await_args.kwargs["blocks"] is None
         assert posts == []  # no text remained, so no chat_postMessage
 
-    def test_footer_rides_with_the_text_and_files(self, tmp_path):
+    # Slack keeps blocks other than rich text on a file message but does not
+    # draw them, so the footer (changed files + grey meta line) never rides on
+    # the files: it follows them as its own message.
+    def test_footer_follows_the_file_message_on_its_own(self, tmp_path):
         chart = tmp_path / "chart.png"
         chart.write_bytes(b"PNG")
-        footer = [_meta_context_block("3 tools · 1m02s")]
+        footer = [
+            {"type": "section", "text": {"type": "mrkdwn", "text": "*Changed files*"}},
+            _meta_context_block("3 tools · 1m02s"),
+        ]
+        order: list[str] = []
 
         up, posts = _run_deliver(
-            f"Here.\n@@attach {chart}", upload_return=([str(chart)], True), footer_blocks=footer,
+            f"Here.\n@@attach {chart}", upload_return=([str(chart)], True),
+            footer_blocks=footer, order=order,
         )
 
-        blocks = up.await_args.kwargs["blocks"]
-        assert blocks[0] == {"type": "markdown", "text": "Here."}
-        assert blocks[-1] == footer[0]
-        assert posts == []
+        assert up.await_args.kwargs["blocks"] == [{"type": "markdown", "text": "Here."}]
+        assert len(posts) == 1
+        assert posts[0]["blocks"] == footer
+        assert posts[0]["thread_ts"] == "T-1"
+        assert "3 tools · 1m02s" in posts[0]["text"]  # notification / fallback text
+        assert order == ["upload", "post"]  # files message first, footer under it
 
-    def test_files_only_reply_carries_the_footer(self, tmp_path):
+    def test_files_only_reply_footer_follows_the_files(self, tmp_path):
         chart = tmp_path / "only.png"
         chart.write_bytes(b"X")
         footer = [_meta_context_block("3 tools · 1m02s")]
 
         up, posts = _run_deliver(
-            f"@@attach {chart}", upload_return=([str(chart)], True), footer_blocks=footer,
+            f"@@attach {chart}", upload_return=([str(chart)], False), footer_blocks=footer,
         )
 
-        assert up.await_args.kwargs["blocks"] == footer
-        assert posts == []
+        assert up.await_args.kwargs["blocks"] is None
+        assert len(posts) == 1
+        assert posts[0]["blocks"] == footer
+
+    def test_text_refused_on_the_files_posts_text_with_footer(self, tmp_path):
+        chart = tmp_path / "chart.png"
+        chart.write_bytes(b"PNG")
+        footer = [_meta_context_block("3 tools · 1m02s")]
+
+        up, posts = _run_deliver(
+            f"Here.\n@@attach {chart}", upload_return=([str(chart)], False),
+            footer_blocks=footer,
+        )
+
+        assert len(posts) == 1  # the text and its footer as one message
+        assert posts[0]["blocks"] == [{"type": "markdown", "text": "Here."}, footer[0]]
+
+    def test_footer_post_failure_is_not_raised(self, tmp_path):
+        chart = tmp_path / "chart.png"
+        chart.write_bytes(b"PNG")
+        footer = [_meta_context_block("3 tools · 1m02s")]
+
+        # The reply and files are already out; a failed footer must not error the run.
+        up, posts = _run_deliver(
+            f"Here.\n@@attach {chart}", upload_return=([str(chart)], True),
+            footer_blocks=footer, post_error=RuntimeError("boom"),
+        )
+
+        up.assert_awaited_once()
 
 
 def _post_with_capture(footer_blocks):
