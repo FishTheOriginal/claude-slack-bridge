@@ -13,6 +13,7 @@ env in ``claude_handler._run_claude``), so ALL Slack file I/O lives here and is
 driven by the daemon, not the subprocess.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -115,6 +116,10 @@ def parse_attach_markers(reply: str) -> tuple[str, list[str]]:
 
 # Slack shows at most 10 files on one message; more spill into follow-up ones.
 MAX_FILES_PER_MESSAGE = 10
+# How long upload_files(wait_until_shown=True) waits for Slack to post the file
+# message, and how often it asks. Images, videos and PDFs take ~1s.
+SHARE_TIMEOUT = 10.0
+SHARE_POLL_INTERVAL = 0.5
 
 
 async def upload_files(
@@ -125,6 +130,9 @@ async def upload_files(
     *,
     blocks: list[dict] | None = None,
     session_factory: Callable[[], Any] | None = None,
+    wait_until_shown: bool = False,
+    share_timeout: float = SHARE_TIMEOUT,
+    sleep: Callable[[float], Any] = asyncio.sleep,
 ) -> tuple[list[str], bool]:
     """Upload each EXISTING path into the thread, together in as few messages as possible.
 
@@ -139,6 +147,11 @@ async def upload_files(
     files are shared without them and ``blocks_posted`` is False, so the caller
     posts the text itself. Missing paths and per-file upload errors are logged
     and skipped, not raised.
+
+    ``files.completeUploadExternal`` returns before Slack posts the file message
+    (it processes images, videos and PDFs first), so a message the caller posts
+    right after would land above the files. With *wait_until_shown* this returns
+    only once the last share is in the channel, or after *share_timeout* seconds.
     """
     reserved: list[tuple[str, str]] = []  # (path, file_id)
     make_session = session_factory or aiohttp.ClientSession
@@ -163,6 +176,7 @@ async def upload_files(
 
     uploaded: list[str] = []
     blocks_posted = False
+    last_shared: str | None = None
     for i in range(0, len(reserved), MAX_FILES_PER_MESSAGE):
         batch = reserved[i:i + MAX_FILES_PER_MESSAGE]
         try:
@@ -175,10 +189,38 @@ async def upload_files(
             )
             continue
         blocks_posted = blocks_posted or posted
+        last_shared = batch[-1][1]
         for path, _ in batch:
             uploaded.append(path)
             logger.info("Uploaded %s to thread %s", path, thread_ts)
+    if wait_until_shown and last_shared:
+        await _wait_until_shared(slack_client, last_shared, channel, share_timeout, sleep)
     return uploaded, blocks_posted
+
+
+async def _wait_until_shared(
+    slack_client: Any,
+    file_id: str,
+    channel: str,
+    timeout: float,
+    sleep: Callable[[float], Any],
+) -> None:
+    """Wait until ``files.info`` lists *file_id*'s share in *channel*, at most *timeout* s.
+
+    The share appears with the file message's ts, so a message posted after
+    this lands under the files. Best-effort: a refusal or timeout is logged.
+    """
+    for _ in range(max(1, int(timeout / SHARE_POLL_INTERVAL))):
+        try:
+            info = await slack_client.files_info(file=file_id)
+        except Exception as exc:
+            logger.warning("Could not check that file %s is shown (%s).", file_id, exc)
+            return
+        shares = (info.get("file") or {}).get("shares") or {}
+        if any(channel in by_channel for by_channel in shares.values()):
+            return
+        await sleep(SHARE_POLL_INTERVAL)
+    logger.warning("File %s not shown in %s after %.0fs; posting on.", file_id, channel, timeout)
 
 
 async def _share(

@@ -126,6 +126,9 @@ class TestDeliverResponse:
         assert posts[0]["thread_ts"] == "T-1"
         assert "3 tools · 1m02s" in posts[0]["text"]  # notification / fallback text
         assert order == ["upload", "post"]  # files message first, footer under it
+        # ...and only once Slack shows the files: it posts them after the upload
+        # call returns, so a footer sent at once would land above them.
+        assert up.await_args.kwargs["wait_until_shown"] is True
 
     def test_files_only_reply_footer_follows_the_files(self, tmp_path):
         chart = tmp_path / "only.png"
@@ -139,6 +142,7 @@ class TestDeliverResponse:
         assert up.await_args.kwargs["blocks"] is None
         assert len(posts) == 1
         assert posts[0]["blocks"] == footer
+        assert up.await_args.kwargs["wait_until_shown"] is True
 
     def test_text_refused_on_the_files_posts_text_with_footer(self, tmp_path):
         chart = tmp_path / "chart.png"
@@ -151,6 +155,7 @@ class TestDeliverResponse:
         )
 
         assert len(posts) == 1  # the text and its footer as one message
+        assert up.await_args.kwargs["wait_until_shown"] is True  # text goes under the files
         assert posts[0]["blocks"] == [{"type": "markdown", "text": "Here."}, footer[0]]
 
     def test_footer_post_failure_is_not_raised(self, tmp_path):
