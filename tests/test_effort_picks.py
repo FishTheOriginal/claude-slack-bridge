@@ -35,8 +35,8 @@ def test_invalid_effort_names(name):
 
 class TestEffortTable:
     def test_repo_table_matches_the_decided_defaults(self):
-        assert claude_handler._MODEL_EFFORT == _BUILTIN_MODEL_EFFORT == {
-            "fable": "high", "opus": "xhigh", "sonnet": "high", "haiku": "medium", "default": "high"}
+        assert claude_handler._load_model_effort() == _BUILTIN_MODEL_EFFORT == {
+            "fable": "high", "opus": "high", "sonnet": "high", "haiku": "medium", "default": "high"}
 
     def test_family_default_substring_match_and_default(self):
         assert _model_effort_default("fable") == "high"
