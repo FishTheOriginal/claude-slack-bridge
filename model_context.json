@@ -31,7 +31,7 @@
   "_effort_comment": "Default reasoning effort per model family, used when neither the message tag, the thread nor the channel picks one (low|medium|high|xhigh; max is thread/message-only and is ignored here). Keys matched as substrings of the model id, longest match wins; 'default' when no key matches.",
   "effort": {
     "fable": "high",
-    "opus": "xhigh",
+    "opus": "high",
     "sonnet": "high",
     "haiku": "medium",
     "default": "high"

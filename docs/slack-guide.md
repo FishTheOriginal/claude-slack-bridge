@@ -24,7 +24,7 @@ One page for people who drive Claude Code from Slack. The bot works inside the p
 - **Effort** is how hard it thinks: `low`, `medium`, `high`, `xhigh` or `max`. Same phrases: `use xhigh for this thread`, `make high this channel's default effort`, `back to the default effort`. `max` is for a thread or a single message, never a channel.
 - **@-mention the bot in the message that asks.** A thread reply without the mention never changes the thread's or channel's model or effort, so you can discuss levels freely; a new thread's first message always carries the mention.
 - **Confirmation:** after a change the reply ends with one line per change, e.g. `🎚️ Effort for this thread: xhigh (was high) — say "back to the default effort" to undo.` If a change couldn't be applied, a note says why instead.
-- **Defaults** when nothing is picked: Fable high, Opus xhigh, Sonnet high, Haiku medium.
+- **Defaults** when nothing is picked: Fable high, Opus high, Sonnet high, Haiku medium.
 - **One message only:** start it with `[xhigh]` or `[max]`, e.g. `[max] why does the signup test fail only on CI?`; nothing sticks, and in a thread reply it needs no @-mention. Writing `ultrathink` anywhere in a message asks for deeper reasoning on that turn.
 - **Ask** "what model and effort are you on?" and it tells you.
 
