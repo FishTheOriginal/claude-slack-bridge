@@ -392,3 +392,75 @@ class TestUploadFiles:
         assert _upload(client, []) == ([], False)
         client.files_getUploadURLExternal.assert_not_awaited()
         client.api_call.assert_not_awaited()
+
+
+def _shares(*channels):
+    """A files.info reply whose file is shared into *channels* (none: not yet)."""
+    return {"file": {"shares": {"private": {ch: [{"ts": "1.1"}] for ch in channels}}}}
+
+
+class TestWaitUntilShown:
+    # completeUploadExternal returns before Slack posts the file message (images,
+    # videos and PDFs are processed first), so anything posted right after it,
+    # like the reply footer, lands ABOVE the files. With wait_until_shown the
+    # upload returns only once files.info lists the share in the channel.
+    def test_waits_for_the_share_of_the_last_file(self, tmp_path):
+        a = tmp_path / "a.png"
+        a.write_bytes(b"PNG")
+        client = _upload_client()
+        client.files_info.side_effect = [_shares(), _shares("C-other"), _shares("C1")]
+        sleeps: list[float] = []
+
+        async def _sleep(s):
+            sleeps.append(s)
+
+        uploaded, _ = _upload(client, [str(a)], wait_until_shown=True, sleep=_sleep)
+
+        assert uploaded == [str(a)]
+        assert [c.kwargs for c in client.files_info.await_args_list] == [{"file": "F1"}] * 3
+        assert len(sleeps) == 2
+
+    def test_gives_up_after_the_timeout(self, tmp_path, caplog):
+        a = tmp_path / "a.png"
+        a.write_bytes(b"PNG")
+        client = _upload_client()
+        client.files_info.return_value = _shares()
+
+        async def _sleep(_s):
+            pass
+
+        uploaded, _ = _upload(
+            client, [str(a)], wait_until_shown=True, sleep=_sleep, share_timeout=1.0,
+        )
+
+        assert uploaded == [str(a)]
+        assert client.files_info.await_count == int(1.0 / attachments.SHARE_POLL_INTERVAL)
+        assert "not shown" in caplog.text
+
+    def test_files_info_errors_do_not_raise(self, tmp_path):
+        a = tmp_path / "a.png"
+        a.write_bytes(b"PNG")
+        client = _upload_client()
+        client.files_info.side_effect = RuntimeError("missing_scope")
+
+        async def _sleep(_s):
+            pass
+
+        uploaded, _ = _upload(client, [str(a)], wait_until_shown=True, sleep=_sleep)
+
+        assert uploaded == [str(a)]
+        client.files_info.assert_awaited_once()  # no point retrying a refusal
+
+    def test_no_wait_by_default(self, tmp_path):
+        a = tmp_path / "a.png"
+        a.write_bytes(b"PNG")
+        client = _upload_client()
+
+        _upload(client, [str(a)])
+
+        client.files_info.assert_not_awaited()
+
+    def test_nothing_shared_nothing_to_wait_for(self, tmp_path):
+        client = _upload_client()
+        _upload(client, [str(tmp_path / "missing.png")], wait_until_shown=True)
+        client.files_info.assert_not_awaited()

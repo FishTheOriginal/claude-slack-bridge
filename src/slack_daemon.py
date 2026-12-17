@@ -640,6 +640,9 @@ class SlackDaemon:
         _, text_posted = await attachments.upload_files(
             self._app.client, channel=channel, thread_ts=thread_ts, paths=paths,
             blocks=last["blocks"] if last else None,
+            # Whatever follows (footer, or text Slack refused on the files) must
+            # wait for the file message, or it lands above the files.
+            wait_until_shown=bool(footer_blocks or last),
         )
         if last and not text_posted:
             if footer_blocks:
