@@ -732,7 +732,7 @@ _BUILTIN_MODEL_PRICES = {
 # Default reasoning effort by model substring ("default" when no key matches);
 # fallback when the file has no usable "effort" table.
 _BUILTIN_MODEL_EFFORT: dict[str, str] = {
-    "fable": "high", "opus": "high", "sonnet": "high", "haiku": "medium", "default": "high",
+    "fable": "xhigh", "opus": "xhigh", "sonnet": "xhigh", "haiku": "xhigh", "default": "xhigh",
 }
 
 
