@@ -66,7 +66,7 @@ Set the following in `.env` to enable:
 
 When the Claude CLI on the server gets logged out, the daemon handles the sign-in itself, with no model call and no server access:
 
-1. A run that comes back "Not logged in" (or `@bot reauth` at any time) makes the daemon start `claude auth login` and post its sign-in link in the thread.
+1. A run whose reply says the login is over, in any of the CLI's wordings ("Not logged in", "Login expired", "this login reached its time limit", "OAuth token revoked", …), or `@bot reauth` at any time, makes the daemon start `claude auth login` and post its sign-in link in the thread.
 2. Open the link, approve, and reply in the thread with the code the page shows.
 3. The daemon feeds the code to the waiting CLI and confirms with `claude auth status`. A rejected code gets a fresh link (up to 3 per flow); a link waits `REAUTH_TIMEOUT_SECONDS` (default 600). Reply `cancel` to stop.
 
