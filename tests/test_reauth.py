@@ -71,6 +71,11 @@ class TestPureHelpers:
         assert not reauth.looks_logged_out("Sure! Here's the fix.")
         assert reauth.looks_logged_out(
             "Sorry, I encountered an error processing your request. (Not logged in · Please run /login)")
+        # The reason may follow the result subtype and say "this login …".
+        assert reauth.looks_logged_out(
+            "Sorry, I encountered an error processing your request. (success Failed to "
+            "authenticate: this login reached its time limit and cannot be renewed. Run "
+            "claude auth login to sign in again, or use claude setup-token…)")
         # A real answer that quotes the line, or a long one, never triggers.
         assert not reauth.looks_logged_out("The CLI printed: Not logged in")
         assert not reauth.looks_logged_out("Not logged in" + " x" * 200)
@@ -199,6 +204,18 @@ class TestFlow:
         async def go():
             await mgr.start("C1", "T1")
             assert mgr._client.texts()[-1].startswith("⚠️") and mgr.pending_thread is None
+        run(go())
+
+    def test_failed_to_authenticate_reason_checks_the_cli(self, mgr):
+        err = ("Sorry, I encountered an error processing your request. "
+               "(success Failed to authenticate: invalid token)")
+        async def go():
+            await mgr.start_if_logged_out("C1", "T1", err)     # CLI says logged out
+            assert mgr.pending_thread == "T1"
+            await mgr._end()
+            (mgr.tmp / "in").touch()                            # CLI says logged in
+            await mgr.start_if_logged_out("C1", "T3", err)
+            assert mgr.pending_thread is None
         run(go())
 
     def test_auth_failed_error_reply_checks_the_cli(self, mgr):
