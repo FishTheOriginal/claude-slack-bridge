@@ -11,6 +11,7 @@ import stat
 import pytest
 
 import reauth
+from claude_handler import _RUN_FAILURE_PREFIX, _classify_run_error
 from reauth import ReauthManager
 
 GOOD = "goodcode1234567890#state1234567890"
@@ -27,6 +28,13 @@ if [ "$code" = "{GOOD}" ]; then touch "$FAKE_DIR/in"; echo "Login successful."; 
 echo "Login failed: That code wasn't accepted."
 exit 1
 """
+
+
+# What the bot posted on 2026-12-20 when the login hit its time limit.
+TIME_LIMIT_REPLY = (
+    "Sorry, I encountered an error processing your request. (success Failed to "
+    "authenticate: this login reached its time limit and cannot be renewed. Run "
+    "claude auth login to sign in again, or use claude setup-token…)")
 
 
 class FakeClient:
@@ -76,9 +84,45 @@ class TestPureHelpers:
             "Sorry, I encountered an error processing your request. (success Failed to "
             "authenticate: this login reached its time limit and cannot be renewed. Run "
             "claude auth login to sign in again, or use claude setup-token…)")
+        assert reauth.looks_logged_out(TIME_LIMIT_REPLY)
+        assert reauth.looks_logged_out("Invalid API key · Please run /login")
         # A real answer that quotes the line, or a long one, never triggers.
         assert not reauth.looks_logged_out("The CLI printed: Not logged in")
         assert not reauth.looks_logged_out("Not logged in" + " x" * 200)
+        assert not reauth.looks_logged_out("Run `claude auth login` on the server, then /login.")
+
+    @pytest.mark.parametrize("line", [
+        # Every way CLI 2.1.352 words an ended login.
+        "Not logged in · Please run /login",
+        "Not logged in · Run /status for details",
+        "Login expired · Please run /login",
+        "Login expired · Sign in again to continue",
+        "Login expired · Run /login to sign in again, or re-authenticate your Anthropic profile",
+        "Login reached its time limit · Please run /login",
+        "Failed to authenticate: this login reached its time limit · Sign in again to continue",
+        "Failed to authenticate: this login reached its time limit and cannot be renewed. "
+        "Run `claude auth login` to sign in again, or use `claude setup-token` and set "
+        "CLAUDE_CODE_OAUTH_TOKEN for unattended jobs",
+        "Failed to authenticate: OAuth token revoked. Log in again.",
+        "OAuth token revoked · Please run /login",
+        "OAuth access token has been revoked",
+        "OAuth token has expired",
+        "Session expired. Please run /login to sign in again.",
+        "Your sign-in was not accepted. Run `claude auth login` (or /login in a local session), then try again.",
+    ])
+    def test_every_ended_login_wording(self, line):
+        assert reauth.looks_logged_out(line)                    # the reply itself (rc 0)
+        # … and as the bridge words a failed run: subtype + result text, clipped.
+        reason = _classify_run_error(["success " + line])
+        assert reauth.looks_logged_out(f"{_RUN_FAILURE_PREFIX} ({reason})"), reason
+
+    def test_other_failures_are_not_login_trouble(self):
+        for reason in ("rate limited — try again shortly",
+                       "Claude usage limit reached — try again later or check the plan",
+                       "a network problem — try again"):
+            assert reauth._login_state(
+                f"Sorry, I encountered an error processing your request. ({reason})") is None
+        assert reauth._login_state("Sorry, I encountered an error processing your request.") is None
 
     def test_clean_code_strips_slack_dressing(self):
         assert reauth.clean_code(f" `{GOOD}` \n") == GOOD
@@ -206,25 +250,70 @@ class TestFlow:
             assert mgr._client.texts()[-1].startswith("⚠️") and mgr.pending_thread is None
         run(go())
 
-    def test_failed_to_authenticate_reason_checks_the_cli(self, mgr):
-        err = ("Sorry, I encountered an error processing your request. "
-               "(success Failed to authenticate: invalid token)")
+    def test_auth_trouble_asks_the_cli_then_links_or_hints(self, mgr):
+        errs = [
+            "Sorry, I encountered an error processing your request. (success Failed to authenticate: invalid token)",
+            "Sorry, I encountered an error processing your request. (authentication failed — check the API key)",
+            'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error"}}',
+            # How a failed run words "Invalid API key · Please run /login".
+            "Sorry, I encountered an error processing your request. (%s)"
+            % _classify_run_error(["success Invalid API key · Please run /login"]),
+        ]
         async def go():
-            await mgr.start_if_logged_out("C1", "T1", err)     # CLI says logged out
-            assert mgr.pending_thread == "T1"
-            await mgr._end()
-            (mgr.tmp / "in").touch()                            # CLI says logged in
-            await mgr.start_if_logged_out("C1", "T3", err)
+            for err in errs:
+                await mgr.start_if_logged_out("C1", "T1", err)     # CLI says logged out
+                assert mgr.pending_thread == "T1", err
+                await mgr._end()
+            (mgr.tmp / "in").touch()                                # CLI says logged in
+            before = len(mgr._client.posted)
+            for err in errs:
+                await mgr.start_if_logged_out("C1", "T3", err)
+            # No link (the stored login may be fine), one pointer at the command.
             assert mgr.pending_thread is None
+            assert len(mgr._client.posted) == before + 1
+            assert "`reauth`" in mgr._client.texts()[-1] and URL not in mgr._client.texts()[-1]
         run(go())
 
-    def test_auth_failed_error_reply_checks_the_cli(self, mgr):
-        err = "Sorry, I encountered an error processing your request. (authentication failed — check the API key)"
+    def test_stored_login_does_not_veto_a_clear_logged_out_line(self, mgr):
+        """A login that hit its time limit or was revoked can still be stored,
+        so `claude auth status` is not asked when the line is clear."""
+        (mgr.tmp / "in").touch()
         async def go():
-            await mgr.start_if_logged_out("C1", "T1", err)     # CLI says logged out
-            assert mgr.pending_thread == "T1"
+            await mgr.start_if_logged_out("C1", "T1", TIME_LIMIT_REPLY)
+            assert mgr.pending_thread == "T1" and URL in mgr._client.texts()[-1]
             await mgr._end()
-            (mgr.tmp / "in").touch()                            # CLI says logged in
-            await mgr.start_if_logged_out("C1", "T3", err)
-            assert mgr.pending_thread is None
         run(go())
+
+    def test_failing_again_in_the_waiting_thread_keeps_its_link(self, mgr):
+        async def go():
+            await mgr.start_if_logged_out("C1", "T1", TIME_LIMIT_REPLY)
+            proc = mgr._flow.proc
+            await mgr.start_if_logged_out("C1", "T1", TIME_LIMIT_REPLY)   # e.g. a pasted link
+            assert spawned(mgr) == 1 and mgr._flow.proc is proc
+            assert "still logged out" in mgr._client.texts()[-1]
+            assert await mgr.maybe_handle("C1", "T1", "U1", GOOD, event_ts="2")
+            assert mgr._client.texts()[-1].startswith("✅")
+        run(go())
+
+
+class TestAuthStatus:
+    """`claude auth status` prints JSON; a login past loginExpiresAt is over."""
+
+    def _cli(self, mgr, monkeypatch, body, rc=0):
+        cli = mgr.tmp / "status-cli"
+        cli.write_text(f"#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\nexit {rc}\n")
+        cli.chmod(0o755)
+        monkeypatch.setattr(reauth, "CLAUDE_BIN", str(cli))
+
+    @pytest.mark.parametrize("body, rc, expected", [
+        ('{"loggedIn": true, "loginExpiresAt": "2999-01-18T21:25:12.378Z"}', 0, True),
+        ('{"loggedIn": true, "loginExpiresAt": null}', 0, True),
+        ('{"loggedIn": true, "loginExpiresAt": "2020-01-18T21:25:12.378Z"}', 0, False),
+        ('{"loggedIn": false, "loginExpiresAt": null}', 1, False),
+        ('{"loggedIn": false}', 0, False),
+        ('Logged in as someone', 0, True),          # an older CLI: exit code only
+        ('{"loggedIn": true, "loginExpiresAt": "soon"}', 0, True),
+    ])
+    def test_logged_in(self, mgr, monkeypatch, body, rc, expected):
+        self._cli(mgr, monkeypatch, body, rc)
+        assert run(reauth.logged_in()) is expected
