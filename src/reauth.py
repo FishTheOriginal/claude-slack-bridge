@@ -46,7 +46,12 @@ _LOGGED_OUT_STARTS = (
 )
 
 
-_AUTH_FAILED = "authentication failed"
+# Auth errors that may or may not mean logged out: `claude auth status` decides.
+_AUTH_FAILED = ("authentication failed", "failed to authenticate")
+# The bridge's own failure reply; its bracketed reason is the CLI's error text,
+# which may carry a prefix such as the result subtype ("(success Failed to
+# authenticate: this login reached its time limit …)").
+_FAILURE_REPLY = "sorry, i encountered an error processing your request."
 
 
 def looks_logged_out(reply: str) -> bool:
@@ -54,8 +59,15 @@ def looks_logged_out(reply: str) -> bool:
     text = (reply or "").strip().lower()
     if len(text) >= 300:
         return False
-    # Verbatim, or as the reason in the bridge's own "error (reason)" reply.
-    return text.startswith(_LOGGED_OUT_STARTS) or any(f"({p}" in text for p in _LOGGED_OUT_STARTS)
+    if text.startswith(_LOGGED_OUT_STARTS) or any(f"({p}" in text for p in _LOGGED_OUT_STARTS):
+        return True
+    # Inside the bridge's error reply the phrase may sit anywhere in the reason.
+    return text.startswith(_FAILURE_REPLY) and any(p in text for p in _LOGGED_OUT_STARTS)
+
+
+def _auth_failed(reply: str) -> bool:
+    text = (reply or "").lower()
+    return len(text) < 300 and any(p in text for p in _AUTH_FAILED)
 
 
 def allowed_users() -> frozenset[str]:
@@ -197,7 +209,7 @@ class ReauthManager:
         try:
             if not looks_logged_out(reply):
                 # The bridge's own "authentication failed" error reply: ask the CLI.
-                if not (_AUTH_FAILED in (reply or "") and len(reply) < 300) or await logged_in():
+                if not _auth_failed(reply) or await logged_in():
                     return
             if self._flow is not None and self._flow.thread_ts != thread_ts:
                 return      # one notice is enough; don't nag every failing thread
