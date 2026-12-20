@@ -16,11 +16,13 @@ REAUTH_TIMEOUT_SECONDS    How long a link waits for its code (default 600).
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
 import shutil
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -34,40 +36,68 @@ EXIT_WAIT_SECONDS = 60    # for the CLI to exchange the code and exit
 _URL_RE = re.compile(r"https://\S+/oauth/authorize\?\S+")
 _CODE_RE = re.compile(r"[\w\-.~#+/=]{20,}")
 _MENTION_RE = re.compile(r"<@[A-Z0-9]+>")
-# What a logged-out `claude -p` answers instead of a reply. Matched only at the
-# start of a short reply (or of its bracketed error reason), so a real answer
-# that merely quotes one never triggers.
-_LOGGED_OUT_STARTS = (
+# How the CLI says its login is over. A login can end many ways (never signed
+# in, expired, hit its time limit, revoked, not accepted) and the CLI words each
+# differently in different places, so these are the stable fragments rather than
+# whole lines.
+_LOGGED_OUT = (
     "not logged in",
     "login expired",
-    "login reached its time limit",
-    "oauth token has expired",
-    "invalid api key · please run /login",
+    "session expired",
+    "login reached its time limit",         # "Login reached its time limit · …"
+    "this login reached its time limit",    # "Failed to authenticate: this login …"
+    "token has expired",
+    "token revoked",
+    "token has been revoked",
+    "sign-in was not accepted",
+    "please run /login",
+    "run /login to sign in",
+    "claude auth login",
+    "log in again",
+    "sign in again",
 )
-
-
-# Auth errors that may or may not mean logged out: `claude auth status` decides.
-_AUTH_FAILED = ("authentication failed", "failed to authenticate")
-# The bridge's own failure reply; its bracketed reason is the CLI's error text,
-# which may carry a prefix such as the result subtype ("(success Failed to
-# authenticate: this login reached its time limit …)").
+# Auth trouble that may or may not mean logged out: `claude auth status` decides,
+# and when it still says logged in (it cannot see a revoked token) the thread
+# gets a one-line pointer at the `reauth` command instead of a link.
+_AUTH_TROUBLE = (
+    "authentication failed", "failed to authenticate", "authentication_error",
+    "unauthorized", "/login", " 401",
+)
+# The bridge's own failure reply. Its bracketed reason is the CLI's error text
+# (never the model's), possibly after the result subtype: "(success Failed to
+# authenticate: this login reached its time limit …)".
 _FAILURE_REPLY = "sorry, i encountered an error processing your request."
+_MAX_NOTICE = 300       # a longer reply is an answer, not the CLI's error line
+# What may precede a fragment at the start of a plain reply.
+_OPENERS = ("failed to authenticate: ", "failed to authenticate. ", "api error: ",
+            "invalid api key · ", "your ", "oauth ", "access ")
+
+
+def _login_state(reply: str) -> "str | None":
+    """"out" = the CLI said its login is over, "maybe" = auth trouble, else None.
+
+    In the bridge's failure reply the fragments count anywhere. A plain reply
+    could be Claude's own words, so there it must be short and open with one
+    (after an optional opener such as "Failed to authenticate:").
+    """
+    text = (reply or "").strip().lower().replace("`", "")
+    if text.startswith(_FAILURE_REPLY):
+        if any(p in text for p in _LOGGED_OUT):
+            return "out"
+        return "maybe" if any(p in text for p in _AUTH_TROUBLE) else None
+    if len(text) >= _MAX_NOTICE:
+        return None
+    head = text
+    for opener in _OPENERS:
+        head = head.removeprefix(opener)
+    if head.startswith(_LOGGED_OUT):
+        return "out"
+    return "maybe" if text.startswith(_AUTH_TROUBLE[:2]) else None
 
 
 def looks_logged_out(reply: str) -> bool:
-    """True when *reply* is the CLI's own "you are logged out" line."""
-    text = (reply or "").strip().lower()
-    if len(text) >= 300:
-        return False
-    if text.startswith(_LOGGED_OUT_STARTS) or any(f"({p}" in text for p in _LOGGED_OUT_STARTS):
-        return True
-    # Inside the bridge's error reply the phrase may sit anywhere in the reason.
-    return text.startswith(_FAILURE_REPLY) and any(p in text for p in _LOGGED_OUT_STARTS)
-
-
-def _auth_failed(reply: str) -> bool:
-    text = (reply or "").lower()
-    return len(text) < 300 and any(p in text for p in _AUTH_FAILED)
+    """True when *reply* is the CLI saying its login is over."""
+    return _login_state(reply) == "out"
 
 
 def allowed_users() -> frozenset[str]:
@@ -98,19 +128,45 @@ def is_code(text: str) -> bool:
     return bool(_CODE_RE.fullmatch(clean_code(text)))
 
 
+def _past(stamp: Any) -> bool:
+    """True when the ISO time *stamp* (`loginExpiresAt`) has passed."""
+    if not isinstance(stamp, str) or not stamp:
+        return False
+    try:
+        when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when <= datetime.now(timezone.utc)
+
+
 async def logged_in() -> bool:
-    """`claude auth status` exits 0 when logged in, 1 when not."""
+    """Ask `claude auth status`: it exits 0 when logged in, 1 when not.
+
+    A stored login may be past its time limit, so the `loginExpiresAt` it
+    prints is checked as well.
+    """
     try:
         proc = await asyncio.create_subprocess_exec(
             CLAUDE_BIN, "auth", "status",
             stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        return await asyncio.wait_for(proc.wait(), 30) == 0
+        out, _ = await asyncio.wait_for(proc.communicate(), 30)
     except (OSError, asyncio.TimeoutError) as exc:
         logger.warning("claude auth status failed: %s", exc)
         return False
+    if proc.returncode != 0:
+        return False
+    try:
+        status = json.loads(out.decode(errors="replace"))
+    except ValueError:
+        return True         # no JSON to refine the exit code with
+    if not isinstance(status, dict):
+        return True
+    return status.get("loggedIn") is not False and not _past(status.get("loginExpiresAt"))
 
 
 @dataclass
@@ -133,6 +189,7 @@ class ReauthManager:
         self._flow: "_Flow | None" = None
         self._lock = asyncio.Lock()
         self._last_event = ""   # Slack sends a mention twice (message + app_mention)
+        self._hinted: set[str] = set()  # threads already pointed at the command
 
     @property
     def pending_thread(self) -> "str | None":
@@ -205,14 +262,32 @@ class ReauthManager:
             await self._post_link(self._flow)
 
     async def start_if_logged_out(self, channel: str, thread_ts: str, reply: str) -> None:
-        """Hook for a finished run: start a flow when its reply says logged out."""
+        """Hook for a finished run: offer the sign-in when its reply says logged out."""
         try:
-            if not looks_logged_out(reply):
-                # The bridge's own "authentication failed" error reply: ask the CLI.
-                if not _auth_failed(reply) or await logged_in():
-                    return
-            if self._flow is not None and self._flow.thread_ts != thread_ts:
+            state = _login_state(reply)
+            if state is None:
+                return
+            logger.info("Thread %s: reply reports a login problem (%s).", thread_ts, state)
+            if state == "maybe" and await logged_in():
+                # The CLI still holds a login; it may be dead all the same.
+                if thread_ts not in self._hinted:
+                    self._hinted.add(thread_ts)
+                    await self._say(
+                        channel, thread_ts,
+                        "🔑 If Claude's login on the server has ended, reply "
+                        f"`{COMMAND}` here for a sign-in link.")
+                return
+            flow = self._flow
+            if flow is not None and flow.thread_ts != thread_ts:
                 return      # one notice is enough; don't nag every failing thread
+            if flow is not None and flow.proc is not None and flow.proc.returncode is None:
+                # A link is already waiting here: a new one would kill it under
+                # a user who is halfway through signing in.
+                await self._say(
+                    channel, thread_ts,
+                    "🔑 Claude is still logged out. The sign-in link above is waiting "
+                    f"for its code; reply `{COMMAND}` for a new link.")
+                return
             await self.start(channel, thread_ts)
         except Exception as exc:
             logger.error("Could not start re-auth for %s: %s", thread_ts, exc)
@@ -237,6 +312,7 @@ class ReauthManager:
             "🔑 *Claude is logged out.* To sign it in again:\n"
             f"1. Open <{url}|this sign-in link> and approve.\n"
             "2. Reply in this thread with the code the page shows — just the code.\n"
+            "Only this link's code works here, not one from a sign-in started elsewhere.\n"
             f"The link waits {minutes} min. Reply `cancel` to stop.",
         )
         flow.expiry = asyncio.create_task(self._expire(flow))
@@ -307,6 +383,7 @@ class ReauthManager:
                     logger.warning("Re-auth code exchange failed: %s", exc)
             if ok:
                 logger.info("Claude CLI re-authenticated from Slack thread %s.", flow.thread_ts)
+                self._hinted.clear()
                 await self._end()
                 await self._say(flow.channel, flow.thread_ts,
                                 "✅ Claude is signed in again. Send your message again.")

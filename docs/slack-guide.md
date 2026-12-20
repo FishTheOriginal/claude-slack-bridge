@@ -12,8 +12,10 @@ One page for people who drive Claude Code from Slack. The bot works inside the p
 
 ## When Claude is logged out
 
-- If the bot's Claude login on the server has ended, the run replies `Not logged in` and the bot follows with `🔑 Claude is logged out` and a **sign-in link**. Open it, approve, and **reply in that thread with the code** the page shows (just the code). `✅ Claude is signed in again` means it worked; send your message again.
-- A wrong or stale code gets a fresh link (3 tries); a link waits 10 minutes. Reply `cancel` to stop, or `@claude-bot reauth` (in a thread: just `reauth`) to get a link at any time.
+- If the bot's Claude login on the server has ended (signed out, expired, reached its time limit, revoked), the run replies with the error (`Not logged in`, `Failed to authenticate: this login reached its time limit`, …) and the bot follows with `🔑 Claude is logged out` and a **sign-in link**. Open it, approve, and **reply in that thread with the code** the page shows (just the code). `✅ Claude is signed in again` means it worked; send your message again.
+- Only that link's code works: a code or link from `claude auth login` run by hand on the server is not accepted in Slack. No server access is needed.
+- A wrong or stale code gets a fresh link (3 tries); a link waits 10 minutes. Reply `cancel` to stop, or `@claude-bot reauth` (in a thread: just `reauth`) to get a link at any time. Other messages in that thread leave the waiting link in place.
+- When an error only might be the login (`authentication failed`), the bot checks; if it can't tell, it says `🔑 If Claude's login on the server has ended, reply reauth` instead of posting a link.
 - Only one sign-in runs at a time; `reauth` in another thread moves it there. An admin can limit who may do this (`SECURITY_REAUTH_USERS`); by default anyone who can use the bot can.
 
 ## Model and effort
