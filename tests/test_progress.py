@@ -253,6 +253,7 @@ def test_model_config_file_matches_builtins():
 @pytest.mark.parametrize("model,price", [
     ("claude-fable-5-2", (8, 40, 0.2)), ("claude-fable-5-1", (10, 50, 0.25)),
     ("claude-fable-5", (10, 50, 1)), ("claude-mythos-5-2", (8, 40, 0.2)),
+    ("claude-opus-5-6", (4, 20, 0.2)), ("claude-sonnet-5-6[1m]", (2, 10, 0.1)),
     ("claude-opus-5-5", (4, 20, 0.2)), ("claude-opus-5", (5, 25, 0.5)),
     ("claude-opus-4-8", (5, 25, 0.5)), ("claude-sonnet-5-5", (2, 10, 0.1)),
     ("claude-sonnet-5", (2, 10, 0.2)), ("claude-sonnet-4-6", (3, 15, 0.3)),
