@@ -721,9 +721,11 @@ _BUILTIN_MODEL_PRICES = {
     "mythos-5-2": _Price(8.0, 40.0, 0.2),
     "opus": _Price(5.0, 25.0, 0.5),
     "opus-5-5": _Price(4.0, 20.0, 0.2),
+    "opus-5-6": _Price(4.0, 20.0, 0.2),
     "sonnet": _Price(3.0, 15.0, 0.3),
     "sonnet-5": _Price(2.0, 10.0, 0.2),
     "sonnet-5-5": _Price(2.0, 10.0, 0.1),
+    "sonnet-5-6": _Price(2.0, 10.0, 0.1),
     "haiku": _Price(1.0, 5.0, 0.1),
     "haiku-5-5": _Price(0.1, 0.5, 0.01, 100_000, _Price(0.5, 2.5, 0.05)),
 }
