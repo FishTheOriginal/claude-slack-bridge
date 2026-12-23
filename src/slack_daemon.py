@@ -134,6 +134,9 @@ _LIVE_BANNER = "🔄 *Working…*  ·  live status — not the reply"
 _DONE_TAG = "  ·  not the reply"
 
 
+_SECTION_TEXT_MAX = 3000  # Slack's limit for a section block's text
+
+
 def _reply_footer_blocks(reporter: "Any | None") -> list[dict]:
     """Blocks appended under the final reply so it carries the run's summary once
     the live status is removed: the changed-files list, then the dimmed meta line
@@ -149,6 +152,8 @@ def _reply_footer_blocks(reporter: "Any | None") -> list[dict]:
     blocks: list[dict] = []
     files = getattr(p, "files", "")
     if files:
+        if len(files) > _SECTION_TEXT_MAX:  # Slack refuses the whole message past it
+            files = files[:_SECTION_TEXT_MAX - 2].rsplit("\n", 1)[0] + "\n…"
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": files}})
     meta = _meta_context_block(getattr(p, "meta", ""))
     if meta:
@@ -157,11 +162,12 @@ def _reply_footer_blocks(reporter: "Any | None") -> list[dict]:
 
 
 def _blocks_fallback_text(blocks: list[dict]) -> str:
-    """The plain ``text`` for a message of section/context *blocks* (notifications)."""
+    """The plain ``text`` of markdown/section/context *blocks*."""
     parts: list[str] = []
     for block in blocks:
-        if isinstance(block.get("text"), dict):
-            parts.append(block["text"].get("text", ""))
+        text = block.get("text")
+        if text:
+            parts.append(text.get("text", "") if isinstance(text, dict) else text)
         for element in block.get("elements", []):
             if isinstance(element, dict) and element.get("text"):
                 parts.append(element["text"])
@@ -708,7 +714,7 @@ class SlackDaemon:
                 "markdown block rejected (%s); posting as text",
                 exc.response.get("error"),
             )
-            text = payload["blocks"][0]["text"]
+            text = _blocks_fallback_text(payload["blocks"])
             resp = await self._app.client.chat_postMessage(
                 channel=channel, thread_ts=thread_ts, text=text, mrkdwn=True,
             )

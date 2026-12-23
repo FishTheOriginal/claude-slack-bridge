@@ -137,9 +137,33 @@ class TestDeliverResponse:
         )
 
         update = client.chat_update.await_args.kwargs
-        assert update["text"] == "Here."
+        assert update["text"] == "Here.\n*Changed files*\n3 tools · 1m02s"
         assert "blocks" not in update and "mrkdwn" not in update
         assert update["file_ids"] == ["F1"]
+
+    def test_rejected_blocks_keep_the_whole_piece_and_the_summary(self, chart):
+        refusal = SlackApiError("no", {"error": "invalid_blocks"})
+        text = "\n\n".join(f"paragraph {i} " + "x" * 400 for i in range(40))
+        (piece,) = build_markdown_payloads(text)
+        assert len(piece["blocks"]) > 1
+
+        client = _run_deliver(
+            f"{text}\n@@attach {chart}", client=_slack([refusal]), footer_blocks=_footer(),
+        )
+
+        sent = _posts(client)[-1]["text"]
+        assert "paragraph 0 " in sent and "paragraph 39 " in sent
+        assert "3 tools · 1m02s" in sent
+
+    def test_rejected_summary_only_message_posts_it_as_text(self, chart):
+        refusal = SlackApiError("no", {"error": "invalid_blocks"})
+
+        client = _run_deliver(
+            f"@@attach {chart}", client=_slack([refusal]), footer_blocks=_footer(),
+        )
+
+        assert _posts(client)[-1]["text"] == "*Changed files*\n3 tools · 1m02s"
+        assert client.chat_update.await_args.kwargs["file_ids"] == ["F1"]
 
     def test_failed_summary_post_is_not_raised_and_files_still_go_out(self, chart):
         client = _run_deliver(
@@ -222,6 +246,17 @@ class TestReplyFooter:
         assert blocks[0]["type"] == "section" and "1 file changed" in blocks[0]["text"]["text"]
         meta_text = blocks[1]["elements"][0]["text"]
         assert "subagent" in meta_text and "brainstorming" in meta_text  # counts + skills
+
+    def test_long_changed_files_list_fits_a_section(self):
+        # Slack refuses a section over 3000 characters, and with it the reply.
+        files = "\n".join(f"• `some_rather_long_module_name_{i}.py`  +1/−1" for i in range(99))
+
+        (block,) = _reply_footer_blocks(_FakeReporter(_FakeProg(files=files)))
+
+        shown = block["text"]["text"]
+        assert len(shown) <= 3000
+        assert shown.endswith("\n…")
+        assert files.startswith(shown[:-2])  # cut at a line end
 
     def test_footer_empty_without_progress(self):
         assert _reply_footer_blocks(None) == []
