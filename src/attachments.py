@@ -5,8 +5,8 @@ The daemon (which holds the bot token) uses these helpers to:
   * INBOUND: download files a user attached in Slack (``url_private``) to a
     per-thread temp dir, so the local paths can be injected into Claude's prompt.
   * OUTBOUND: parse the agent's ``@@attach <abs_path>`` markers out of its reply,
-    upload the existing paths into the thread with the remaining text, so the
-    reply and its files land as one message.
+    attach the existing paths to the reply message, so the text, summary and
+    files land as one message.
 
 The ``claude -p`` subprocess never has the bot token (it is stripped from its
 env in ``claude_handler._run_claude``), so ALL Slack file I/O lives here and is
@@ -116,10 +116,6 @@ def parse_attach_markers(reply: str) -> tuple[str, list[str]]:
 
 # Slack shows at most 10 files on one message; more spill into follow-up ones.
 MAX_FILES_PER_MESSAGE = 10
-# How long upload_files(wait_until_shown=True) waits for Slack to post the file
-# message, and how often it asks. Images, videos and PDFs take ~1s.
-SHARE_TIMEOUT = 10.0
-SHARE_POLL_INTERVAL = 0.5
 
 
 async def upload_files(
@@ -128,33 +124,81 @@ async def upload_files(
     thread_ts: str,
     paths: list[str],
     *,
-    blocks: list[dict] | None = None,
+    post_message: Callable[[], Any] | None = None,
     session_factory: Callable[[], Any] | None = None,
-    wait_until_shown: bool = False,
-    share_timeout: float = SHARE_TIMEOUT,
-    sleep: Callable[[float], Any] = asyncio.sleep,
-) -> tuple[list[str], bool]:
+) -> list[str]:
     """Upload each EXISTING path into the thread, together in as few messages as possible.
 
-    Slack's external upload, step by step: reserve each file
-    (``files.getUploadURLExternal``), send its bytes, then share them all with
-    ONE ``files.completeUploadExternal`` per ``MAX_FILES_PER_MESSAGE`` files.
-    *blocks* (the reply text) ride on the first share, so the text and its files
-    land as one message. ``files_upload_v2`` is not used: it sends ``blocks`` in
-    the query string, which Slack refuses past a couple of KB.
+    *post_message*, when given, posts the reply message and returns
+    ``(ts, kwargs_sent)``; the first ``MAX_FILES_PER_MESSAGE`` files are then
+    attached to it with ``chat.update``, so text, summary and files are one
+    message. They are not put on the file share itself: Slack does not draw the
+    grey context line there. If attaching fails, the files are uploaded again
+    and shared as a file message under the reply.
 
-    Returns ``(uploaded_paths, blocks_posted)``. When Slack refuses the blocks the
-    files are shared without them and ``blocks_posted`` is False, so the caller
-    posts the text itself. Missing paths and per-file upload errors are logged
-    and skipped, not raised.
+    The upload is Slack's external one, step by step (reserve, send bytes,
+    complete) because a file must be completed without a channel to be attached.
 
-    ``files.completeUploadExternal`` returns before Slack posts the file message
-    (it processes images, videos and PDFs first), so a message the caller posts
-    right after would land above the files. With *wait_until_shown* this returns
-    only once the last share is in the channel, or after *share_timeout* seconds.
+    Returns the uploaded paths. Missing paths and per-file upload errors are
+    logged and skipped, not raised. *post_message* is called even when no file
+    makes it; if it raises, the files are shared first and the error re-raised.
     """
-    reserved: list[tuple[str, str]] = []  # (path, file_id)
     make_session = session_factory or aiohttp.ClientSession
+    reserved = await _reserve(slack_client, paths, make_session)
+    uploaded: list[str] = []
+
+    if post_message is not None:
+        try:
+            ts, message = await post_message()
+        except Exception:
+            await _share_all(slack_client, reserved, channel, thread_ts)  # files still go out
+            raise
+        first, reserved = reserved[:MAX_FILES_PER_MESSAGE], reserved[MAX_FILES_PER_MESSAGE:]
+        if first:
+            try:
+                await _complete(slack_client, first)
+                await slack_client.chat_update(
+                    channel=channel, ts=ts, file_ids=[fid for _, fid in first], **message
+                )
+                uploaded = [path for path, _ in first]
+            except Exception as exc:
+                logger.warning(
+                    "Attaching files to the reply failed (%s) — sharing them under it.", exc
+                )
+                # A completed file cannot be completed again, so upload afresh.
+                again = await _reserve(slack_client, [p for p, _ in first], make_session)
+                reserved = again + reserved
+
+    uploaded += await _share_all(slack_client, reserved, channel, thread_ts)
+
+    for path in uploaded:
+        logger.info("Uploaded %s to thread %s", path, thread_ts)
+    return uploaded
+
+
+async def _share_all(
+    slack_client: Any, reserved: list[tuple[str, str]], channel: str, thread_ts: str
+) -> list[str]:
+    """Share *reserved* in the thread as file messages; return the paths that went out."""
+    shared: list[str] = []
+    for i in range(0, len(reserved), MAX_FILES_PER_MESSAGE):
+        batch = reserved[i:i + MAX_FILES_PER_MESSAGE]
+        try:
+            await _complete(slack_client, batch, channel_id=channel, thread_ts=thread_ts)
+        except Exception as exc:
+            logger.warning(
+                "Sharing %s failed (%s) — skipping.", ", ".join(p for p, _ in batch), exc
+            )
+            continue
+        shared.extend(path for path, _ in batch)
+    return shared
+
+
+async def _reserve(
+    slack_client: Any, paths: list[str], make_session: Callable[[], Any]
+) -> list[tuple[str, str]]:
+    """Reserve a file id for each existing path and send its bytes: ``(path, file_id)``."""
+    reserved: list[tuple[str, str]] = []
     async with make_session() as session:
         for path in paths:
             if not os.path.isfile(path):
@@ -173,84 +217,10 @@ async def upload_files(
                 logger.warning("Upload of %s failed (%s) — skipping.", path, exc)
                 continue
             reserved.append((path, ticket["file_id"]))
-
-    uploaded: list[str] = []
-    blocks_posted = False
-    last_shared: str | None = None
-    for i in range(0, len(reserved), MAX_FILES_PER_MESSAGE):
-        batch = reserved[i:i + MAX_FILES_PER_MESSAGE]
-        try:
-            posted = await _share(
-                slack_client, batch, channel, thread_ts, blocks if i == 0 else None
-            )
-        except Exception as exc:
-            logger.warning(
-                "Sharing %s failed (%s) — skipping.", ", ".join(p for p, _ in batch), exc
-            )
-            continue
-        blocks_posted = blocks_posted or posted
-        last_shared = batch[-1][1]
-        for path, _ in batch:
-            uploaded.append(path)
-            logger.info("Uploaded %s to thread %s", path, thread_ts)
-    if wait_until_shown and last_shared:
-        await _wait_until_shared(slack_client, last_shared, channel, share_timeout, sleep)
-    return uploaded, blocks_posted
+    return reserved
 
 
-async def _wait_until_shared(
-    slack_client: Any,
-    file_id: str,
-    channel: str,
-    timeout: float,
-    sleep: Callable[[float], Any],
-) -> None:
-    """Wait until ``files.info`` lists *file_id*'s share in *channel*, at most *timeout* s.
-
-    The share appears with the file message's ts, so a message posted after
-    this lands under the files. Best-effort: a refusal or timeout is logged.
-    """
-    for _ in range(max(1, int(timeout / SHARE_POLL_INTERVAL))):
-        try:
-            info = await slack_client.files_info(file=file_id)
-        except Exception as exc:
-            logger.warning("Could not check that file %s is shown (%s).", file_id, exc)
-            return
-        shares = (info.get("file") or {}).get("shares") or {}
-        if any(channel in by_channel for by_channel in shares.values()):
-            return
-        await sleep(SHARE_POLL_INTERVAL)
-    logger.warning("File %s not shown in %s after %.0fs; posting on.", file_id, channel, timeout)
-
-
-async def _share(
-    slack_client: Any,
-    batch: list[tuple[str, str]],
-    channel: str,
-    thread_ts: str,
-    blocks: list[dict] | None,
-) -> bool:
-    """Post the reserved ``(path, file_id)`` *batch* as ONE message in the thread.
-
-    *blocks*, when given, go above the files. Returns whether they went out: when
-    Slack refuses them the files are shared without them (a second refusal
-    raises). Sent as a POST body (``data=``) so a long reply fits.
-    """
-    data = {
-        "files": json.dumps([{"id": fid, "title": os.path.basename(p)} for p, fid in batch]),
-        "channel_id": channel,
-        "thread_ts": thread_ts,
-    }
-    if blocks:
-        try:
-            await slack_client.api_call(
-                "files.completeUploadExternal", data={**data, "blocks": json.dumps(blocks)}
-            )
-            return True
-        except Exception as exc:
-            logger.warning(
-                "Slack refused the reply text with the files (%s) — sharing them without it.",
-                exc,
-            )
-    await slack_client.api_call("files.completeUploadExternal", data=data)
-    return False
+async def _complete(slack_client: Any, batch: list[tuple[str, str]], **share: str) -> None:
+    """Finish the upload of *batch*; with ``channel_id``/``thread_ts`` also post it."""
+    files = json.dumps([{"id": fid, "title": os.path.basename(p)} for p, fid in batch])
+    await slack_client.api_call("files.completeUploadExternal", data={"files": files, **share})

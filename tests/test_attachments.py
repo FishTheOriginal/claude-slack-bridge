@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 
+import pytest
+
 import attachments
 from attachments import download_files
 from claude_handler import _append_attachment_note
@@ -290,10 +292,9 @@ class TestUploadFiles:
         client = _upload_client()
         session = FakeUploadSession()
 
-        uploaded, blocks_posted = _upload(client, [str(a), str(b)], session)
+        uploaded = _upload(client, [str(a), str(b)], session)
 
         assert uploaded == [str(a), str(b)]
-        assert blocks_posted is False
         assert [c.kwargs for c in client.files_getUploadURLExternal.await_args_list] == [
             {"filename": "a.png", "length": 3}, {"filename": "b.pdf", "length": 4},
         ]
@@ -306,41 +307,13 @@ class TestUploadFiles:
         assert data["thread_ts"] == "T-1"
         assert "blocks" not in data
 
-    def test_blocks_ride_on_the_same_message(self, tmp_path):
-        a = tmp_path / "a.png"
-        a.write_bytes(b"PNG")
-        blocks = [{"type": "markdown", "text": "Here it is."}]
-        client = _upload_client()
-
-        uploaded, blocks_posted = _upload(client, [str(a)], blocks=blocks)
-
-        assert uploaded == [str(a)]
-        assert blocks_posted is True
-        (data,) = _completes(client)
-        # Sent in the POST body: Slack refuses a long reply in the query string.
-        assert json.loads(data["blocks"]) == blocks
-
-    def test_rejected_blocks_retry_without_them(self, tmp_path):
-        a = tmp_path / "a.png"
-        a.write_bytes(b"PNG")
-        client = _upload_client(complete_side_effect=[RuntimeError("invalid_blocks"), {"ok": True}])
-
-        uploaded, blocks_posted = _upload(
-            client, [str(a)], blocks=[{"type": "markdown", "text": "x"}]
-        )
-
-        assert uploaded == [str(a)]
-        assert blocks_posted is False
-        first, second = _completes(client)
-        assert "blocks" in first and "blocks" not in second
-
     def test_skips_nonexistent_path(self, tmp_path):
         good = tmp_path / "good.png"
         good.write_bytes(b"X")
         missing = str(tmp_path / "nope.png")
         client = _upload_client()
 
-        uploaded, _ = _upload(client, [missing, str(good)])
+        uploaded = _upload(client, [missing, str(good)])
 
         assert uploaded == [str(good)]
         assert client.files_getUploadURLExternal.await_count == 1
@@ -353,114 +326,125 @@ class TestUploadFiles:
         b.write_bytes(b"B")
         client = _upload_client()
 
-        uploaded, _ = _upload(client, [str(a), str(b)], FakeUploadSession(fail_urls={"u1"}))
+        uploaded = _upload(client, [str(a), str(b)], FakeUploadSession(fail_urls={"u1"}))
 
         assert uploaded == [str(b)]
         (data,) = _completes(client)
         assert [f["id"] for f in json.loads(data["files"])] == ["F2"]
 
     def test_more_files_than_one_message_holds_spill_over(self, tmp_path):
-        n = attachments.MAX_FILES_PER_MESSAGE + 2
-        paths = []
-        for i in range(n):
-            p = tmp_path / f"f{i}.txt"
-            p.write_bytes(b"x")
-            paths.append(str(p))
+        paths = _files(tmp_path, attachments.MAX_FILES_PER_MESSAGE + 2)
         client = _upload_client()
 
-        uploaded, blocks_posted = _upload(client, paths, blocks=[{"type": "markdown", "text": "x"}])
-
-        assert uploaded == paths
-        assert blocks_posted is True
+        assert _upload(client, paths) == paths
         first, second = _completes(client)
         assert len(json.loads(first["files"])) == attachments.MAX_FILES_PER_MESSAGE
         assert len(json.loads(second["files"])) == 2
-        assert "blocks" in first and "blocks" not in second  # text rides on the first
-
-    def test_nothing_uploaded_means_blocks_not_posted(self, tmp_path):
-        client = _upload_client()
-
-        uploaded, blocks_posted = _upload(
-            client, [str(tmp_path / "nope.png")], blocks=[{"type": "markdown", "text": "x"}]
-        )
-
-        assert (uploaded, blocks_posted) == ([], False)
-        client.api_call.assert_not_awaited()
 
     def test_empty_paths_no_upload(self):
         client = _upload_client()
-        assert _upload(client, []) == ([], False)
+        assert _upload(client, []) == []
         client.files_getUploadURLExternal.assert_not_awaited()
         client.api_call.assert_not_awaited()
 
 
-def _shares(*channels):
-    """A files.info reply whose file is shared into *channels* (none: not yet)."""
-    return {"file": {"shares": {"private": {ch: [{"ts": "1.1"}] for ch in channels}}}}
+def _poster(client, message=None):
+    """A ``post_message`` callback that records its place among the Slack calls."""
+    async def _post():
+        await client.post_message()
+        return "9.9", message or {"text": "fallback", "blocks": [{"type": "markdown", "text": "x"}]}
+
+    return _post
 
 
-class TestWaitUntilShown:
-    # completeUploadExternal returns before Slack posts the file message (images,
-    # videos and PDFs are processed first), so anything posted right after it,
-    # like the reply footer, lands ABOVE the files. With wait_until_shown the
-    # upload returns only once files.info lists the share in the channel.
-    def test_waits_for_the_share_of_the_last_file(self, tmp_path):
-        a = tmp_path / "a.png"
-        a.write_bytes(b"PNG")
+def _names(client) -> list[str]:
+    """Names of the Slack calls made, in order."""
+    return [c[0] for c in client.mock_calls if not c[0].startswith("files_getUpload")]
+
+
+def _files(tmp_path, n) -> list[str]:
+    paths = []
+    for i in range(n):
+        p = tmp_path / f"f{i}.txt"
+        p.write_bytes(b"x")
+        paths.append(str(p))
+    return paths
+
+
+class TestAttachToMessage:
+    """With ``post_message`` the files are attached to that message, so the text,
+    summary and files are one message (Slack draws a normal message's grey line,
+    but not the one on a file share)."""
+
+    def test_message_is_posted_then_the_files_attached_to_it(self, tmp_path):
+        paths = _files(tmp_path, 2)
         client = _upload_client()
-        client.files_info.side_effect = [_shares(), _shares("C-other"), _shares("C1")]
-        sleeps: list[float] = []
+        message = {"text": "fallback", "blocks": [{"type": "context", "elements": []}]}
 
-        async def _sleep(s):
-            sleeps.append(s)
+        uploaded = _upload(client, paths, post_message=_poster(client, message))
 
-        uploaded, _ = _upload(client, [str(a)], wait_until_shown=True, sleep=_sleep)
-
-        assert uploaded == [str(a)]
-        assert [c.kwargs for c in client.files_info.await_args_list] == [{"file": "F1"}] * 3
-        assert len(sleeps) == 2
-
-    def test_gives_up_after_the_timeout(self, tmp_path, caplog):
-        a = tmp_path / "a.png"
-        a.write_bytes(b"PNG")
-        client = _upload_client()
-        client.files_info.return_value = _shares()
-
-        async def _sleep(_s):
-            pass
-
-        uploaded, _ = _upload(
-            client, [str(a)], wait_until_shown=True, sleep=_sleep, share_timeout=1.0,
+        assert uploaded == paths
+        assert _names(client) == ["post_message", "api_call", "chat_update"]
+        (data,) = _completes(client)
+        assert "channel_id" not in data and "thread_ts" not in data  # not shared on its own
+        client.chat_update.assert_awaited_once_with(
+            channel="C1", ts="9.9", file_ids=["F1", "F2"], **message
         )
 
-        assert uploaded == [str(a)]
-        assert client.files_info.await_count == int(1.0 / attachments.SHARE_POLL_INTERVAL)
-        assert "not shown" in caplog.text
-
-    def test_files_info_errors_do_not_raise(self, tmp_path):
-        a = tmp_path / "a.png"
-        a.write_bytes(b"PNG")
+    def test_refused_attach_shares_the_files_under_the_message(self, tmp_path, caplog):
+        paths = _files(tmp_path, 1)
         client = _upload_client()
-        client.files_info.side_effect = RuntimeError("missing_scope")
+        client.chat_update.side_effect = RuntimeError("unable_to_share_files")
+        session = FakeUploadSession()
 
-        async def _sleep(_s):
-            pass
+        uploaded = _upload(client, paths, session, post_message=_poster(client))
 
-        uploaded, _ = _upload(client, [str(a)], wait_until_shown=True, sleep=_sleep)
+        assert uploaded == paths
+        assert "unable_to_share_files" in caplog.text
+        assert [url for url, _ in session.posts] == ["u1", "u2"]  # uploaded afresh
+        _, shared = _completes(client)
+        assert (shared["channel_id"], shared["thread_ts"]) == ("C1", "T-1")
+        assert [f["id"] for f in json.loads(shared["files"])] == ["F2"]
 
-        assert uploaded == [str(a)]
-        client.files_info.assert_awaited_once()  # no point retrying a refusal
-
-    def test_no_wait_by_default(self, tmp_path):
-        a = tmp_path / "a.png"
-        a.write_bytes(b"PNG")
+    def test_files_past_one_message_follow_in_another(self, tmp_path):
+        paths = _files(tmp_path, attachments.MAX_FILES_PER_MESSAGE + 2)
         client = _upload_client()
 
-        _upload(client, [str(a)])
+        uploaded = _upload(client, paths, post_message=_poster(client))
 
-        client.files_info.assert_not_awaited()
+        assert uploaded == paths
+        first, second = _completes(client)
+        assert "channel_id" not in first
+        assert second["channel_id"] == "C1"
+        assert len(json.loads(second["files"])) == 2
+        attached = client.chat_update.await_args.kwargs["file_ids"]
+        assert attached == [f"F{i}" for i in range(1, attachments.MAX_FILES_PER_MESSAGE + 1)]
 
-    def test_nothing_shared_nothing_to_wait_for(self, tmp_path):
+    def test_message_is_posted_even_when_no_file_makes_it(self, tmp_path):
         client = _upload_client()
-        _upload(client, [str(tmp_path / "missing.png")], wait_until_shown=True)
-        client.files_info.assert_not_awaited()
+
+        uploaded = _upload(client, [str(tmp_path / "nope.png")], post_message=_poster(client))
+
+        assert uploaded == []
+        assert _names(client) == ["post_message"]
+
+    def test_without_a_message_the_files_are_shared_in_the_thread(self, tmp_path):
+        client = _upload_client()
+
+        _upload(client, _files(tmp_path, 1))
+
+        (data,) = _completes(client)
+        assert (data["channel_id"], data["thread_ts"]) == ("C1", "T-1")
+        client.chat_update.assert_not_awaited()
+
+    def test_failed_post_still_shares_the_files(self, tmp_path):
+        client = _upload_client()
+
+        async def _post():
+            raise RuntimeError("ratelimited")
+
+        with pytest.raises(RuntimeError, match="ratelimited"):
+            _upload(client, _files(tmp_path, 1), post_message=_post)
+
+        (data,) = _completes(client)
+        assert (data["channel_id"], data["thread_ts"]) == ("C1", "T-1")

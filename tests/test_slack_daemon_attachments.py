@@ -4,172 +4,188 @@ import asyncio
 import types
 from unittest.mock import AsyncMock, patch
 
+import pytest
+from slack_sdk.errors import SlackApiError
+
 from slack_daemon import SlackDaemon, _meta_context_block, _reply_footer_blocks
 from slack_markdown import build_markdown_payloads
 
 
-def _run_deliver(
-    response, *, upload_return=([], False), footer_blocks=None, order=None, post_error=None,
-):
-    """Run the REAL _deliver_response with a capturing client and a stubbed
-    upload_files. Returns (upload_files mock, chat_postMessage kwargs list).
+class _Session:
+    """Stands in for aiohttp.ClientSession while file bytes are sent."""
+
+    def post(self, _url, data):
+        return self
+
+    status = 200
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _slack(post_errors=()):
+    """A fake Slack client: message N gets ts ``N``, file N gets id ``FN``."""
+    client = AsyncMock()
+    stamps = iter(range(1, 1000))
+    errors = list(post_errors)
+
+    async def _post(**_kw):
+        if errors:
+            raise errors.pop(0)
+        return {"ts": str(next(stamps))}
+
+    async def _ticket(filename, length):
+        n = next(ids)
+        return {"upload_url": f"u{n}", "file_id": f"F{n}"}
+
+    ids = iter(range(1, 1000))
+    client.chat_postMessage.side_effect = _post
+    client.files_getUploadURLExternal.side_effect = _ticket
+    return client
+
+
+def _run_deliver(response, *, client=None, footer_blocks=None):
+    """Run the REAL _deliver_response and upload_files against a fake client.
 
     SlackDaemon.__init__ builds an AsyncSocketModeHandler that creates an
     aiohttp.ClientSession, which requires a running event loop — so the daemon
     MUST be constructed inside asyncio.run, not at module/helper top level.
     """
+    client = client or _slack()
+
     async def _main():
-        posts: list[dict] = []
-
-        log = order if order is not None else []
-
-        class _C:
-            async def chat_postMessage(self, **kw):
-                log.append("post")
-                if post_error is not None:
-                    raise post_error
-                posts.append(kw)
-                return {"ts": "1"}
-
-        async def _upload(*_a, **_kw):
-            log.append("upload")
-            return upload_return
-
-        with patch(
-            "slack_daemon.attachments.upload_files",
-            new=AsyncMock(side_effect=_upload),
-        ) as up:
-            d = SlackDaemon(bot_token="xoxb-test", app_token="xapp-test")
-            d._app = types.SimpleNamespace(client=_C())  # stub the bolt app's client
+        d = SlackDaemon(bot_token="xoxb-test", app_token="xapp-test")
+        d._app = types.SimpleNamespace(client=client)  # stub the bolt app's client
+        with patch("attachments.aiohttp.ClientSession", _Session):
             await d._deliver_response("C1", "T-1", response, footer_blocks=footer_blocks)
-            return up, posts
 
-    return asyncio.run(_main())
+    asyncio.run(_main())
+    return client
+
+
+def _posts(client) -> list[dict]:
+    return [c.kwargs for c in client.chat_postMessage.await_args_list]
+
+
+def _shared(client) -> list[dict]:
+    return [c.kwargs["data"] for c in client.api_call.await_args_list]
+
+
+def _footer():
+    return [
+        {"type": "section", "text": {"type": "mrkdwn", "text": "*Changed files*"}},
+        _meta_context_block("3 tools · 1m02s"),
+    ]
+
+
+@pytest.fixture
+def chart(tmp_path):
+    path = tmp_path / "chart.png"
+    path.write_bytes(b"PNG")
+    return path
 
 
 class TestDeliverResponse:
-    def test_text_rides_on_the_file_upload(self, tmp_path):
-        chart = tmp_path / "chart.png"
-        chart.write_bytes(b"PNG")
-        reply = f"Here is the chart.\n@@attach {chart}\nDone."
+    def test_text_footer_and_files_are_one_message(self, chart):
+        footer = _footer()
 
-        up, posts = _run_deliver(reply, upload_return=([str(chart)], True))
+        client = _run_deliver(f"Here.\n@@attach {chart}\nDone.", footer_blocks=footer)
 
-        up.assert_awaited_once()
-        kwargs = up.await_args.kwargs
-        assert kwargs["paths"] == [str(chart)]
-        assert kwargs["channel"] == "C1"
-        assert kwargs["thread_ts"] == "T-1"
-        assert kwargs["blocks"] == build_markdown_payloads("Here is the chart.\nDone.")[0]["blocks"]
-        assert posts == []  # the text went out with the file, not on its own
+        (post,) = _posts(client)
+        assert post["blocks"] == [{"type": "markdown", "text": "Here.\nDone."}, *footer]
+        assert post["thread_ts"] == "T-1"
+        update = client.chat_update.await_args.kwargs
+        assert (update["ts"], update["file_ids"]) == ("1", ["F1"])
+        assert update["blocks"] == post["blocks"]  # the edit keeps what was posted
+        assert "channel_id" not in _shared(client)[0]
 
-    def test_text_posted_on_its_own_when_upload_did_not_carry_it(self, tmp_path):
-        missing = tmp_path / "nope.png"  # never created
-        reply = f"text before\n@@attach {missing}\ntext after"
+    def test_summary_only_message_carries_the_files(self, chart):
+        footer = _footer()
 
-        up, posts = _run_deliver(reply, upload_return=([], False))
+        client = _run_deliver(f"@@attach {chart}", footer_blocks=footer)
 
-        assert up.await_args.kwargs["paths"] == [str(missing)]
-        assert len(posts) == 1
-        assert posts[0]["blocks"][0]["text"] == "text before\ntext after"
-        assert "@@attach" not in posts[0]["text"]
+        (post,) = _posts(client)
+        assert post["blocks"] == footer
+        assert "3 tools · 1m02s" in post["text"]  # notification / fallback text
+        assert client.chat_update.await_args.kwargs["file_ids"] == ["F1"]
 
-    def test_long_reply_files_ride_on_the_last_piece(self, tmp_path):
-        chart = tmp_path / "chart.png"
-        chart.write_bytes(b"PNG")
+    def test_files_alone_are_shared_without_a_message(self, chart):
+        client = _run_deliver(f"@@attach {chart}")
+
+        assert _posts(client) == []
+        client.chat_update.assert_not_awaited()
+        assert _shared(client)[0]["thread_ts"] == "T-1"
+
+    def test_long_reply_files_go_on_the_last_piece(self, chart):
         text = "\n\n".join(f"paragraph {i} " + "x" * 400 for i in range(250))
         pieces = build_markdown_payloads(text)
         assert len(pieces) > 1
 
-        up, posts = _run_deliver(f"{text}\n@@attach {chart}", upload_return=([str(chart)], True))
+        client = _run_deliver(f"{text}\n@@attach {chart}")
 
-        assert [p["blocks"] for p in posts] == [p["blocks"] for p in pieces[:-1]]
-        assert up.await_args.kwargs["blocks"] == pieces[-1]["blocks"]
+        assert [p["blocks"] for p in _posts(client)] == [p["blocks"] for p in pieces]
+        assert client.chat_update.await_args.kwargs["ts"] == str(len(pieces))
 
-    def test_no_markers_posts_full_text_no_upload(self):
-        up, posts = _run_deliver("just a normal reply")
+    def test_rejected_markdown_block_attaches_to_the_plain_text(self, chart):
+        refusal = SlackApiError("no", {"error": "invalid_blocks"})
 
-        up.assert_not_awaited()
-        assert len(posts) == 1
-        assert posts[0]["blocks"][0]["text"] == "just a normal reply"
-
-    def test_reply_only_marker_uploads_without_text(self, tmp_path):
-        chart = tmp_path / "only.png"
-        chart.write_bytes(b"X")
-
-        up, posts = _run_deliver(f"@@attach {chart}", upload_return=([str(chart)], False))
-
-        up.assert_awaited_once()
-        assert up.await_args.kwargs["blocks"] is None
-        assert posts == []  # no text remained, so no chat_postMessage
-
-    # Slack keeps blocks other than rich text on a file message but does not
-    # draw them, so the footer (changed files + grey meta line) never rides on
-    # the files: it follows them as its own message.
-    def test_footer_follows_the_file_message_on_its_own(self, tmp_path):
-        chart = tmp_path / "chart.png"
-        chart.write_bytes(b"PNG")
-        footer = [
-            {"type": "section", "text": {"type": "mrkdwn", "text": "*Changed files*"}},
-            _meta_context_block("3 tools · 1m02s"),
-        ]
-        order: list[str] = []
-
-        up, posts = _run_deliver(
-            f"Here.\n@@attach {chart}", upload_return=([str(chart)], True),
-            footer_blocks=footer, order=order,
+        client = _run_deliver(
+            f"Here.\n@@attach {chart}", client=_slack([refusal]), footer_blocks=_footer(),
         )
 
-        assert up.await_args.kwargs["blocks"] == [{"type": "markdown", "text": "Here."}]
-        assert len(posts) == 1
-        assert posts[0]["blocks"] == footer
-        assert posts[0]["thread_ts"] == "T-1"
-        assert "3 tools · 1m02s" in posts[0]["text"]  # notification / fallback text
-        assert order == ["upload", "post"]  # files message first, footer under it
-        # ...and only once Slack shows the files: it posts them after the upload
-        # call returns, so a footer sent at once would land above them.
-        assert up.await_args.kwargs["wait_until_shown"] is True
+        update = client.chat_update.await_args.kwargs
+        assert update["text"] == "Here.\n*Changed files*\n3 tools · 1m02s"
+        assert "blocks" not in update and "mrkdwn" not in update
+        assert update["file_ids"] == ["F1"]
 
-    def test_files_only_reply_footer_follows_the_files(self, tmp_path):
-        chart = tmp_path / "only.png"
-        chart.write_bytes(b"X")
-        footer = [_meta_context_block("3 tools · 1m02s")]
+    def test_rejected_blocks_keep_the_whole_piece_and_the_summary(self, chart):
+        refusal = SlackApiError("no", {"error": "invalid_blocks"})
+        text = "\n\n".join(f"paragraph {i} " + "x" * 400 for i in range(40))
+        (piece,) = build_markdown_payloads(text)
+        assert len(piece["blocks"]) > 1
 
-        up, posts = _run_deliver(
-            f"@@attach {chart}", upload_return=([str(chart)], False), footer_blocks=footer,
+        client = _run_deliver(
+            f"{text}\n@@attach {chart}", client=_slack([refusal]), footer_blocks=_footer(),
         )
 
-        assert up.await_args.kwargs["blocks"] is None
-        assert len(posts) == 1
-        assert posts[0]["blocks"] == footer
-        assert up.await_args.kwargs["wait_until_shown"] is True
+        sent = _posts(client)[-1]["text"]
+        assert "paragraph 0 " in sent and "paragraph 39 " in sent
+        assert "3 tools · 1m02s" in sent
 
-    def test_text_refused_on_the_files_posts_text_with_footer(self, tmp_path):
-        chart = tmp_path / "chart.png"
-        chart.write_bytes(b"PNG")
-        footer = [_meta_context_block("3 tools · 1m02s")]
+    def test_rejected_summary_only_message_posts_it_as_text(self, chart):
+        refusal = SlackApiError("no", {"error": "invalid_blocks"})
 
-        up, posts = _run_deliver(
-            f"Here.\n@@attach {chart}", upload_return=([str(chart)], False),
-            footer_blocks=footer,
+        client = _run_deliver(
+            f"@@attach {chart}", client=_slack([refusal]), footer_blocks=_footer(),
         )
 
-        assert len(posts) == 1  # the text and its footer as one message
-        assert up.await_args.kwargs["wait_until_shown"] is True  # text goes under the files
-        assert posts[0]["blocks"] == [{"type": "markdown", "text": "Here."}, footer[0]]
+        assert _posts(client)[-1]["text"] == "*Changed files*\n3 tools · 1m02s"
+        assert client.chat_update.await_args.kwargs["file_ids"] == ["F1"]
 
-    def test_footer_post_failure_is_not_raised(self, tmp_path):
-        chart = tmp_path / "chart.png"
-        chart.write_bytes(b"PNG")
-        footer = [_meta_context_block("3 tools · 1m02s")]
-
-        # The reply and files are already out; a failed footer must not error the run.
-        up, posts = _run_deliver(
-            f"Here.\n@@attach {chart}", upload_return=([str(chart)], True),
-            footer_blocks=footer, post_error=RuntimeError("boom"),
+    def test_failed_summary_post_is_not_raised_and_files_still_go_out(self, chart):
+        client = _run_deliver(
+            f"@@attach {chart}", client=_slack([RuntimeError("boom")]),
+            footer_blocks=_footer(),
         )
 
-        up.assert_awaited_once()
+        assert _shared(client)[0]["thread_ts"] == "T-1"
+
+    def test_missing_file_still_posts_the_reply(self, tmp_path):
+        client = _run_deliver(f"before\n@@attach {tmp_path / 'nope.png'}\nafter")
+
+        (post,) = _posts(client)
+        assert post["blocks"][0]["text"] == "before\nafter"
+        client.chat_update.assert_not_awaited()
+
+    def test_no_markers_posts_full_text(self):
+        client = _run_deliver("just a normal reply")
+
+        (post,) = _posts(client)
+        assert post["blocks"][0]["text"] == "just a normal reply"
+        client.files_getUploadURLExternal.assert_not_awaited()
 
 
 def _post_with_capture(footer_blocks):
@@ -230,6 +246,17 @@ class TestReplyFooter:
         assert blocks[0]["type"] == "section" and "1 file changed" in blocks[0]["text"]["text"]
         meta_text = blocks[1]["elements"][0]["text"]
         assert "subagent" in meta_text and "brainstorming" in meta_text  # counts + skills
+
+    def test_long_changed_files_list_fits_a_section(self):
+        # Slack refuses a section over 3000 characters, and with it the reply.
+        files = "\n".join(f"• `some_rather_long_module_name_{i}.py`  +1/−1" for i in range(99))
+
+        (block,) = _reply_footer_blocks(_FakeReporter(_FakeProg(files=files)))
+
+        shown = block["text"]["text"]
+        assert len(shown) <= 3000
+        assert shown.endswith("\n…")
+        assert files.startswith(shown[:-2])  # cut at a line end
 
     def test_footer_empty_without_progress(self):
         assert _reply_footer_blocks(None) == []
