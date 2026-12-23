@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 
+import pytest
+
 import attachments
 from attachments import download_files
 from claude_handler import _append_attachment_note
@@ -434,3 +436,15 @@ class TestAttachToMessage:
         (data,) = _completes(client)
         assert (data["channel_id"], data["thread_ts"]) == ("C1", "T-1")
         client.chat_update.assert_not_awaited()
+
+    def test_failed_post_still_shares_the_files(self, tmp_path):
+        client = _upload_client()
+
+        async def _post():
+            raise RuntimeError("ratelimited")
+
+        with pytest.raises(RuntimeError, match="ratelimited"):
+            _upload(client, _files(tmp_path, 1), post_message=_post)
+
+        (data,) = _completes(client)
+        assert (data["channel_id"], data["thread_ts"]) == ("C1", "T-1")

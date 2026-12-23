@@ -18,6 +18,7 @@ import logging
 import os
 import signal
 from pathlib import Path
+from functools import partial
 from typing import Any
 
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
@@ -616,15 +617,12 @@ class SlackDaemon:
         self, channel: str, thread_ts: str, response: str,
         footer_blocks: "list[dict] | None" = None,
     ) -> None:
-        """Post *response* with its ``@@attach`` files, the text and files as ONE message.
+        """Post *response* with its ``@@attach`` files as ONE message.
 
         Marker lines are parsed out and the text split into markdown pieces. All
-        but the last piece are posted as usual; the last one goes out on the file
-        upload itself. If Slack would not take it there (or no file made it),
-        that piece is posted on its own, with *footer_blocks* (the run summary:
-        changed files + meta) under it. Otherwise the footer follows the files as
-        its own message: Slack keeps non-rich-text blocks on a file message but
-        does not show them, so the grey meta line would be lost there.
+        but the last piece are posted as usual. The last one, with *footer_blocks*
+        (the run summary: changed files + meta) under it, is posted and the files
+        attached to it (see ``attachments.upload_files``).
         """
         # A logged-out CLI answers with a fixed line: post it, then the sign-in link.
         asyncio.create_task(self._reauth.start_if_logged_out(channel, thread_ts, response))
@@ -634,36 +632,22 @@ class SlackDaemon:
                 await self._post_response(channel, thread_ts, text, footer_blocks=footer_blocks)
             return
         payloads = build_markdown_payloads(text) if text else []
-        last = payloads.pop() if payloads else None
+        last = payloads.pop() if payloads else {}
         for payload in payloads:
             await self._post_payload(channel, thread_ts, payload)
-        _, text_posted = await attachments.upload_files(
-            self._app.client, channel=channel, thread_ts=thread_ts, paths=paths,
-            blocks=last["blocks"] if last else None,
-            # Whatever follows (footer, or text Slack refused on the files) must
-            # wait for the file message, or it lands above the files.
-            wait_until_shown=bool(footer_blocks or last),
-        )
-        if last and not text_posted:
-            if footer_blocks:
-                last.setdefault("blocks", []).extend(footer_blocks)
-            await self._post_payload(channel, thread_ts, last)
-        elif footer_blocks:
-            await self._post_footer(channel, thread_ts, footer_blocks)
-
-    async def _post_footer(
-        self, channel: str, thread_ts: str, footer_blocks: list[dict]
-    ) -> None:
-        """Post the run summary on its own, under a reply whose text rode on its files.
-
-        Best-effort: the reply and files are already out, so a failure is logged.
-        """
+        if footer_blocks:
+            last["blocks"] = last.get("blocks", []) + footer_blocks
+            last.setdefault("text", _blocks_fallback_text(footer_blocks))
         try:
-            await self._app.client.chat_postMessage(
-                channel=channel, thread_ts=thread_ts, blocks=footer_blocks,
-                text=_blocks_fallback_text(footer_blocks),
+            await attachments.upload_files(
+                self._app.client, channel=channel, thread_ts=thread_ts, paths=paths,
+                post_message=partial(self._post_payload, channel, thread_ts, last)
+                if last else None,
             )
         except Exception as exc:
+            if text:
+                raise
+            # Only the summary was lost: the files are out, so do not error the run.
             logger.warning("Failed to post the reply footer in %s: %s", thread_ts, exc)
 
     async def _add_stop_reaction(self, channel: str, trigger_ts: str) -> None:
@@ -701,12 +685,19 @@ class SlackDaemon:
         for payload in payloads:
             await self._post_payload(channel, thread_ts, payload)
 
-    async def _post_payload(self, channel: str, thread_ts: str, payload: dict) -> None:
-        """``chat_postMessage`` one piece from ``build_markdown_payloads``."""
+    async def _post_payload(
+        self, channel: str, thread_ts: str, payload: dict
+    ) -> "tuple[str, dict]":
+        """``chat_postMessage`` one piece from ``build_markdown_payloads``.
+
+        Returns the message's ts and the content that was accepted, so an edit
+        (attaching files) can send the same again.
+        """
         try:
-            await self._app.client.chat_postMessage(
+            resp = await self._app.client.chat_postMessage(
                 channel=channel, thread_ts=thread_ts, **payload
             )
+            return resp["ts"], payload
         except SlackApiError as exc:
             # Slack rejects markdown blocks whose tables exceed 10k chars
             # (and a few other block limits). Fall back to plain text so the
@@ -717,10 +708,11 @@ class SlackDaemon:
                 "markdown block rejected (%s); posting as text",
                 exc.response.get("error"),
             )
-            await self._app.client.chat_postMessage(
-                channel=channel, thread_ts=thread_ts,
-                text=payload["blocks"][0]["text"], mrkdwn=True,
+            text = payload["blocks"][0]["text"]
+            resp = await self._app.client.chat_postMessage(
+                channel=channel, thread_ts=thread_ts, text=text, mrkdwn=True,
             )
+            return resp["ts"], {"text": text}
 
     async def _handle_session_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter

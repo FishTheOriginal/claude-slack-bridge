@@ -141,14 +141,18 @@ async def upload_files(
 
     Returns the uploaded paths. Missing paths and per-file upload errors are
     logged and skipped, not raised. *post_message* is called even when no file
-    makes it.
+    makes it; if it raises, the files are shared first and the error re-raised.
     """
     make_session = session_factory or aiohttp.ClientSession
     reserved = await _reserve(slack_client, paths, make_session)
     uploaded: list[str] = []
 
     if post_message is not None:
-        ts, message = await post_message()
+        try:
+            ts, message = await post_message()
+        except Exception:
+            await _share_all(slack_client, reserved, channel, thread_ts)  # files still go out
+            raise
         first, reserved = reserved[:MAX_FILES_PER_MESSAGE], reserved[MAX_FILES_PER_MESSAGE:]
         if first:
             try:
@@ -165,6 +169,18 @@ async def upload_files(
                 again = await _reserve(slack_client, [p for p, _ in first], make_session)
                 reserved = again + reserved
 
+    uploaded += await _share_all(slack_client, reserved, channel, thread_ts)
+
+    for path in uploaded:
+        logger.info("Uploaded %s to thread %s", path, thread_ts)
+    return uploaded
+
+
+async def _share_all(
+    slack_client: Any, reserved: list[tuple[str, str]], channel: str, thread_ts: str
+) -> list[str]:
+    """Share *reserved* in the thread as file messages; return the paths that went out."""
+    shared: list[str] = []
     for i in range(0, len(reserved), MAX_FILES_PER_MESSAGE):
         batch = reserved[i:i + MAX_FILES_PER_MESSAGE]
         try:
@@ -174,11 +190,8 @@ async def upload_files(
                 "Sharing %s failed (%s) — skipping.", ", ".join(p for p, _ in batch), exc
             )
             continue
-        uploaded.extend(path for path, _ in batch)
-
-    for path in uploaded:
-        logger.info("Uploaded %s to thread %s", path, thread_ts)
-    return uploaded
+        shared.extend(path for path, _ in batch)
+    return shared
 
 
 async def _reserve(
